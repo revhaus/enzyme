@@ -1,0 +1,118 @@
+# Release on a version tag (docs/RELEASING.md): tests, packaged-jar smoke, then publish to Maven Central after an
+# approval in the `release` environment (which holds the signing and Sonatype secrets), then a GitHub release
+# with the CHANGELOG section of the version.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: v
+        name: Tag, CHANGELOG entry
+        env:
+          VERSION_TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${VERSION_TAG#v}"
+          # X.Y.Z or X.Y.Z-<pre-release> (no build metadata: Maven versions do not carry it)
+          echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
+            || { echo "tag $VERSION_TAG is not vX.Y.Z or vX.Y.Z-<pre-release>"; exit 1; }
+          # the section of this version, matched literally (a version may contain regex characters)
+          awk -v h="## [$VERSION]" '
+            !on && ($0 == h || index($0, h " ") == 1) { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "CHANGELOG.md has no non-empty '## [$VERSION]' section"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: check-tag
+    uses: ./.github/workflows/ci.yml
+
+  dist-smoke:
+    needs: check-tag
+    name: packaged jar on Spark ${{ matrix.spark }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { spark: 4.3.0, project: enzymeSpark43, dir: spark4.3-jvm-2.13 }
+          - { spark: 4.1.4, project: enzymeSpark41, dir: spark4.1-jvm-2.13 }
+          - { spark: 3.5.0, project: enzymeSpark352_12, dir: spark3.5-jvm-2.12 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - run: sbt -batch "${{ matrix.project }}/package"
+      - name: Smoke
+        run: scripts/smoke/dist.sh ${{ matrix.spark }} "$(ls spark/target/${{ matrix.dir }}/enzyme-*.jar | grep -v -E 'sources|javadoc|tests' | head -1)"
+
+  publish:
+    needs: [check-tag, test, dist-smoke]
+    runs-on: ubuntu-latest
+    environment: release # required reviewer: the owner approves every publish
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - name: Publish to Maven Central
+        # publishSigned on the root aggregate publishes every matrix row (each row has its own Scala version, so
+        # no `+`); core and the root are `publish / skip`.
+        run: sbt -batch ci-release
+        env:
+          CI_RELEASE: publishSigned
+          PGP_PASSPHRASE: ${{ secrets.PGP_PASSPHRASE }}
+          PGP_SECRET: ${{ secrets.PGP_SECRET }}
+          SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
+          SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
+
+  github-release:
+    needs: [check-tag, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release notes from CHANGELOG
+        env:
+          VERSION: ${{ needs.check-tag.outputs.version }}
+        run: |
+          # the section of this version, matched literally (a version may contain regex characters)
+          awk -v h="## [$VERSION]" '
+            !on && ($0 == h || index($0, h " ") == 1) { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # a re-run after a release that already exists (docs/RELEASING.md "If publishing fails") does nothing
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then echo "release $GITHUB_REF_NAME exists"; exit 0; fi
+          pre=""; case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" --title "Enzyme ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag $pre

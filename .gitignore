@@ -1,0 +1,12 @@
+target/
+project/target/
+project/project/
+.bsp/
+.idea/
+/work
+vendor/
+*.class
+.sbt/
+spark-warehouse/
+__pycache__/
+metastore_db/

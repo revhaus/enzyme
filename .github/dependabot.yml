@@ -1,0 +1,8 @@
+# Weekly update PRs for the GitHub Actions used by the workflows. Dependabot has no sbt support; sbt plugins,
+# test libraries and Spark patch releases: Scala Steward (docs/RELEASING.md, "Dependencies").
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

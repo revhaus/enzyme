@@ -1,0 +1,32 @@
+#!/bin/bash
+# Smoke test of a packaged jar on a clean Spark binary distribution (docs/RELEASING.md, release CI):
+#   scripts/smoke/dist.sh <spark-version> <jar> [<dist-dir>]
+# Downloads spark-<v>-bin-hadoop3 from archive.apache.org into <dist-dir> (default work/spark-dist) unless it is
+# there, checks its SHA-512, runs scripts/smoke/quick.scala with the jar via --jars and fails unless the join
+# returns the same row with the extension on and off and the report shows a compact relation.
+set -euo pipefail
+V=$1; JAR=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); DIST=${3:-work/spark-dist}
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+mkdir -p "$DIST"; cd "$DIST"
+NAME=spark-$V-bin-hadoop3
+if [ ! -d "$NAME" ]; then
+  URL=https://archive.apache.org/dist/spark/spark-$V/$NAME.tgz
+  curl -sSfLO "$URL"; curl -sSfLO "$URL.sha512"
+  want=$(awk '{print $1}' "$NAME.tgz.sha512" | tr 'A-F' 'a-f'); have=$(shasum -a 512 "$NAME.tgz" | cut -d' ' -f1)
+  [ "$want" = "$have" ] || { echo "SHA-512 mismatch for $NAME.tgz"; exit 1; }
+  tar xzf "$NAME.tgz"
+fi
+EXPLAIN=()
+case $V in 3.*) ;; *) EXPLAIN=(--conf spark.sql.extendedExplainProviders=io.github.revhaus.enzyme.EnzymeExplainGenerator) ;; esac
+LOG=$PWD/smoke-$V.log
+status=0
+"$NAME/bin/spark-shell" --master 'local[2]' --driver-memory 2g --jars "$JAR" \
+  --conf spark.sql.extensions=io.github.revhaus.enzyme.EnzymeExtensions ${EXPLAIN[@]+"${EXPLAIN[@]}"} \
+  -i "$ROOT/scripts/smoke/quick.scala" < /dev/null > "$LOG" 2>&1 || status=$?
+on=$(grep '^SMOKE_ON ' "$LOG" | cut -d' ' -f2- || true); off=$(grep '^SMOKE_OFF ' "$LOG" | cut -d' ' -f2- || true)
+report=$(grep '^SMOKE_REPORT ' "$LOG" || true)
+echo "Spark $V: exit $status, on=[$on] off=[$off]"; echo "$report" | cut -c1-400
+if [ "$status" -ne 0 ] || [ -z "$on" ] || [ "$on" != "$off" ] || ! echo "$report" | grep -q "compact relation: Compact"; then
+  echo "SMOKE FAILED (log $LOG)"; tail -50 "$LOG"; exit 1
+fi
+echo "SMOKE OK"

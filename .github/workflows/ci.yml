@@ -1,0 +1,38 @@
+# Tests every row of the build matrix, one job per row; scripts/test_all.sh runs the
+# same list locally. Also called by release.yml before anything is published.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.project }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [core, enzymeSpark43, enzymeSpark42, enzymeSpark41, enzymeSpark40, enzymeSpark35, enzymeSpark352_12]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # sbt-dynver derives the version from tags
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - name: Test
+        run: sbt -batch "${{ matrix.project }}/test"

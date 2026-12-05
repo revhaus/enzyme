@@ -1,0 +1,11 @@
+Enzyme
+Copyright 2026 Artem Kupchinskiy
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It is an extension of Apache Spark (https://spark.apache.org/), which is developed by The Apache Software
+Foundation and licensed under the Apache License, Version 2.0. Enzyme contains no source code copied from
+Apache Spark; some classes are placed in Spark's package namespaces to use Spark-internal APIs.
+
+The perfect hash index follows the PtrHash construction (R. Groot Koerkamp, "PtrHash: Minimal Perfect Hashing
+at RAM Throughput", 2025); the implementation here is independent.
