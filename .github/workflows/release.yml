@@ -16,7 +16,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: v
@@ -53,7 +53,7 @@ jobs:
           - { spark: 4.1.4, project: enzymeSpark41, dir: spark4.1-jvm-2.13 }
           - { spark: 3.5.0, project: enzymeSpark352_12, dir: spark3.5-jvm-2.12 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: actions/setup-java@v4
@@ -71,7 +71,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: release # required reviewer: the owner approves every publish
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: actions/setup-java@v4
@@ -97,7 +97,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Release notes from CHANGELOG
         env:
           VERSION: ${{ needs.check-tag.outputs.version }}
