@@ -60,15 +60,24 @@ class V2BuildCodegenSuite extends AnyFunSuite with BeforeAndAfterAll {
     case _ => None
   }
 
-  /** Builds `side` with and without generated build code; both must be the same relation, byte for byte. */
-  private def sameRelation(clue: String, side: BuildSide, conf: CompactBuildConf = generated): HashedRelation = {
+  /**
+   * Builds `side` with and without generated build code; both must be the same relation, byte for byte.
+   * `encoderRequired`: the generated encoder must have done the work (only when compiles are synchronous).
+   */
+  private def sameRelation(
+      clue: String,
+      side: BuildSide,
+      conf: CompactBuildConf = generated,
+      encoderRequired: Boolean = true): HashedRelation = {
     val e0 = V2BuildCodegen.stats.value("encoder")
     val withCode = side.compactTyped(conf)
     val usedEncoder = V2BuildCodegen.stats.value("encoder") > e0
     val without = side.compactTyped(interpreted.copy(chunkShift = conf.chunkShift, tuneIndex = conf.tuneIndex))
     assert(v2Format(withCode) == v2Format(without), clue)
     assert(java.util.Arrays.equals(indexBytes(withCode), indexBytes(without)), s"$clue: index bytes differ")
-    if (v2Format(withCode).isDefined && conf.v2Codegen && conf.v2BuildCodegenMinRows == 0) assert(usedEncoder, clue)
+    if (encoderRequired && v2Format(withCode).isDefined && conf.v2Codegen && conf.v2BuildCodegenMinRows == 0) {
+      assert(usedEncoder, clue)
+    }
     assertSameAnswers(clue, side.stock(), withCode.asReadOnlyCopy(), side)
     withCode
   }
@@ -240,7 +249,8 @@ class V2BuildCodegenSuite extends AnyFunSuite with BeforeAndAfterAll {
         V2BuildCodegen.clearCache()
         val side = new BuildSide(Shape(Seq(LongType), Seq.fill(12)(LongType) ++ Seq(IntegerType, DoubleType),
           30000, 1, nullValueShare = 0.01), seed)
-        sameRelation(side.describe, side, generated.copy(v2BuildCodegenMinRows = 0)) // may or may not use it
+        // the compile may or may not be ready when the records are written
+        sameRelation(side.describe, side, generated.copy(v2BuildCodegenMinRows = 0), encoderRequired = false)
       }
     } finally {
       V2BuildCodegen.synchronous = true
