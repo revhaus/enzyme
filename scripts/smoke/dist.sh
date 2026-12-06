@@ -21,10 +21,13 @@ case $V in 3.*) ;; *) EXPLAIN=(--conf spark.sql.extendedExplainProviders=io.gith
 LOG=$PWD/smoke-$V.log
 status=0
 "$NAME/bin/spark-shell" --master 'local[2]' --driver-memory 2g --jars "$JAR" \
+  --conf spark.ui.showConsoleProgress=false \
   --conf spark.sql.extensions=io.github.revhaus.enzyme.EnzymeExtensions ${EXPLAIN[@]+"${EXPLAIN[@]}"} \
   -i "$ROOT/scripts/smoke/quick.scala" < /dev/null > "$LOG" 2>&1 || status=$?
-on=$(grep '^SMOKE_ON ' "$LOG" | cut -d' ' -f2- || true); off=$(grep '^SMOKE_OFF ' "$LOG" | cut -d' ' -f2- || true)
-report=$(grep '^SMOKE_REPORT ' "$LOG" || true)
+# the console progress bar ends its lines with a carriage return: split on it before matching
+OUT=$(tr '\r' '\n' < "$LOG")
+on=$(grep '^SMOKE_ON ' <<< "$OUT" | cut -d' ' -f2- || true); off=$(grep '^SMOKE_OFF ' <<< "$OUT" | cut -d' ' -f2- || true)
+report=$(grep '^SMOKE_REPORT ' <<< "$OUT" || true)
 echo "Spark $V: exit $status, on=[$on] off=[$off]"; echo "$report" | cut -c1-400
 if [ "$status" -ne 0 ] || [ -z "$on" ] || [ "$on" != "$off" ] || ! echo "$report" | grep -q "compact relation: Compact"; then
   echo "SMOKE FAILED (log $LOG)"; tail -50 "$LOG"; exit 1
