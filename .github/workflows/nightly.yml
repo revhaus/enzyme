@@ -31,7 +31,16 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          cache: sbt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/coursier
+            ~/.ivy2/cache
+            ~/.sbt
+          key: sbt-${{ runner.os }}-lowest-${{ matrix.project }}-${{ hashFiles('**/*.sbt', 'project/**') }}
+          restore-keys: |
+            sbt-${{ runner.os }}-lowest-${{ matrix.project }}-
+            sbt-${{ runner.os }}-
       - uses: sbt/setup-sbt@v1
       - run: sbt -batch "${{ matrix.project }}/test"
 
@@ -51,7 +60,16 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-          cache: sbt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/coursier
+            ~/.ivy2/cache
+            ~/.sbt
+          key: sbt-${{ runner.os }}-${{ matrix.project }}-${{ hashFiles('**/*.sbt', 'project/**') }}
+          restore-keys: |
+            sbt-${{ runner.os }}-${{ matrix.project }}-
+            sbt-${{ runner.os }}-
       - uses: sbt/setup-sbt@v1
       - run: sbt -batch "${{ matrix.project }}/test"
 
@@ -73,7 +91,16 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          cache: sbt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/coursier
+            ~/.ivy2/cache
+            ~/.sbt
+          key: sbt-${{ runner.os }}-${{ matrix.project }}-${{ hashFiles('**/*.sbt', 'project/**') }}
+          restore-keys: |
+            sbt-${{ runner.os }}-${{ matrix.project }}-
+            sbt-${{ runner.os }}-
       - uses: sbt/setup-sbt@v1
       - run: sbt -batch "${{ matrix.project }}/package"
       - name: Smoke

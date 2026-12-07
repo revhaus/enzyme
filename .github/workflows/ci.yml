@@ -1,5 +1,7 @@
 # Tests every row of the build matrix, one job per row; scripts/test_all.sh runs the
 # same list locally. Also called by release.yml before anything is published.
+# Dependencies are cached per matrix row (each row resolves its own Spark version), so a row
+# downloads from Maven Central only when the build files change.
 name: CI
 
 on:
@@ -32,7 +34,16 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          cache: sbt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/coursier
+            ~/.ivy2/cache
+            ~/.sbt
+          key: sbt-${{ runner.os }}-${{ matrix.project }}-${{ hashFiles('**/*.sbt', 'project/**') }}
+          restore-keys: |
+            sbt-${{ runner.os }}-${{ matrix.project }}-
+            sbt-${{ runner.os }}-
       - uses: sbt/setup-sbt@v1
       - name: Test
         run: sbt -batch "${{ matrix.project }}/test"
