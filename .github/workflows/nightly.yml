@@ -76,7 +76,7 @@ jobs:
   dist-smoke:
     name: packaged jar on Spark ${{ matrix.spark }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -101,6 +101,12 @@ jobs:
           restore-keys: |
             sbt-${{ runner.os }}-${{ matrix.project }}-
             sbt-${{ runner.os }}-
+      - uses: actions/cache@v4
+        with:
+          path: |
+            work/spark-dist/spark-${{ matrix.spark }}-bin-hadoop3.tgz
+            work/spark-dist/spark-${{ matrix.spark }}-bin-hadoop3.tgz.sha512
+          key: spark-dist-${{ matrix.spark }}
       - uses: sbt/setup-sbt@v1
       - run: sbt -batch "${{ matrix.project }}/package"
       - name: Smoke
