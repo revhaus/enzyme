@@ -42,6 +42,9 @@ jobs:
             sbt-${{ runner.os }}-lowest-${{ matrix.project }}-
             sbt-${{ runner.os }}-
       - uses: sbt/setup-sbt@v1
+      - name: Resolve dependencies
+        # Maven Central answers 429 to bursts from shared runner IPs; retry before the build
+        run: for i in 1 2 3; do sbt -batch "${{ matrix.project }}/update" && exit 0; sleep 60; done; exit 1
       - run: sbt -batch "${{ matrix.project }}/test"
 
   java21:
@@ -71,6 +74,9 @@ jobs:
             sbt-${{ runner.os }}-${{ matrix.project }}-
             sbt-${{ runner.os }}-
       - uses: sbt/setup-sbt@v1
+      - name: Resolve dependencies
+        # Maven Central answers 429 to bursts from shared runner IPs; retry before the build
+        run: for i in 1 2 3; do sbt -batch "${{ matrix.project }}/update" && exit 0; sleep 60; done; exit 1
       - run: sbt -batch "${{ matrix.project }}/test"
 
   dist-smoke:
@@ -111,6 +117,9 @@ jobs:
             work/spark-dist/spark-${{ matrix.spark }}-bin-hadoop3.tgz.sha512
           key: spark-dist-${{ matrix.spark }}
       - uses: sbt/setup-sbt@v1
+      - name: Resolve dependencies
+        # Maven Central answers 429 to bursts from shared runner IPs; retry before the build
+        run: for i in 1 2 3; do sbt -batch "${{ matrix.project }}/update" && exit 0; sleep 60; done; exit 1
       - run: sbt -batch "${{ matrix.project }}/package"
       - name: Smoke
         run: scripts/smoke/dist.sh ${{ matrix.spark }} "$(ls spark/target/${{ matrix.dir }}/enzyme-*.jar | grep -v -E 'sources|javadoc|tests' | head -1)"
