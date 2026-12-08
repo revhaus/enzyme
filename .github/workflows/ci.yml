@@ -45,5 +45,8 @@ jobs:
             sbt-${{ runner.os }}-${{ matrix.project }}-
             sbt-${{ runner.os }}-
       - uses: sbt/setup-sbt@v1
+      - name: Resolve dependencies
+        # Maven Central answers 429 to bursts from shared runner IPs; retry before the build
+        run: for i in 1 2 3; do sbt -batch "${{ matrix.project }}/update" && exit 0; sleep 60; done; exit 1
       - name: Test
         run: sbt -batch "${{ matrix.project }}/test"
