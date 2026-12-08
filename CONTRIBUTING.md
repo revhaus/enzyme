@@ -40,8 +40,9 @@ spark/                      enzyme-spark<minor>_<scala>: one sbt project matrix 
 - New configuration keys: an entry in docs/CONFIGURATION.md, with the default and what it trades.
 - Results must stay identical to vanilla Spark: a change to the relation or the rule comes with tests that
   compare against Spark's built-in relation (see the `*EquivalenceSuite` and `CompactJoinSuite` tests).
-- Hot-path changes (index, arena, probe, build): include before / after numbers (a JMH benchmark or a
-  query timing) measured on an idle machine, before and after runs interleaved.
+- Hot-path changes (index, arena, probe, build): include before / after numbers (a JMH benchmark of
+  `bench/`, see bench/README.md, or a query timing) measured on an idle machine, before and after runs
+  interleaved.
 - Every source file carries the SPDX header of the others (`SPDX-License-Identifier: Apache-2.0`).
 
 ## License
