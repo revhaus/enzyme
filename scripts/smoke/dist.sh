@@ -2,8 +2,9 @@
 # Smoke test of a packaged jar on a clean Spark binary distribution (docs/RELEASING.md, release CI):
 #   scripts/smoke/dist.sh <spark-version> <jar> [<dist-dir>]
 # Downloads spark-<v>-bin-hadoop3 into <dist-dir> (default work/spark-dist) unless it is there, from the Apache
-# CDN (current releases) or else archive.apache.org (all releases, often slow), checks its SHA-512, runs scripts/smoke/quick.scala with the jar via --jars and fails unless the join
-# returns the same row with the extension on and off and the report shows a compact relation.
+# CDN (current releases) or else archive.apache.org (all releases, often slow), and checks its SHA-512. Feeds
+# scripts/smoke/quick.scala to spark-shell with the jar via --jars and fails unless the join returns the same row
+# with the extension on and off and the report shows a compact relation.
 set -euo pipefail
 V=$1; JAR=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); DIST=${3:-work/spark-dist}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -34,8 +35,10 @@ status=0
 "$NAME/bin/spark-shell" --master 'local[2]' --driver-memory 2g --jars "$JAR" \
   --conf spark.ui.showConsoleProgress=false \
   --conf spark.sql.extensions=io.github.revhaus.enzyme.EnzymeExtensions ${EXPLAIN[@]+"${EXPLAIN[@]}"} \
-  -i "$ROOT/scripts/smoke/quick.scala" < /dev/null > "$LOG" 2>&1 || status=$?
-# the console progress bar ends its lines with a carriage return: split on it before matching
+  < "$ROOT/scripts/smoke/quick.scala" > "$LOG" 2>&1 || status=$?
+# the script goes through stdin: Spark 4.0's shell ignores -i. The REPL prints results after its prompt, so the
+# script starts each marker on a new line; the console progress bar ends its lines with a carriage return: split
+# on it before matching
 OUT=$(tr '\r' '\n' < "$LOG")
 on=$(grep '^SMOKE_ON ' <<< "$OUT" | cut -d' ' -f2- || true); off=$(grep '^SMOKE_OFF ' <<< "$OUT" | cut -d' ' -f2- || true)
 report=$(grep '^SMOKE_REPORT ' <<< "$OUT" || true)
