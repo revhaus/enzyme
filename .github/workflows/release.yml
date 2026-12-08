@@ -50,7 +50,9 @@ jobs:
       matrix:
         include:
           - { spark: 4.3.0, project: enzymeSpark43, dir: spark4.3-jvm-2.13 }
+          - { spark: 4.2.1, project: enzymeSpark42, dir: spark4.2-jvm-2.13 }
           - { spark: 4.1.4, project: enzymeSpark41, dir: spark4.1-jvm-2.13 }
+          - { spark: 4.0.5, project: enzymeSpark40, dir: spark4.0-jvm-2.13 }
           - { spark: 3.5.0, project: enzymeSpark352_12, dir: spark3.5-jvm-2.12 }
     steps:
       - uses: actions/checkout@v7

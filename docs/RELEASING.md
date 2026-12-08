@@ -42,7 +42,7 @@ workflow fails if the tag has no section and uses the section as the GitHub rele
    git push origin vX.Y.Z
    ```
 3. `.github/workflows/release.yml` runs: the tag and CHANGELOG check, the full CI matrix, the packaged jar on
-   clean Spark distributions (`scripts/smoke/dist.sh`: 4.3.0, 4.1.4, 3.5.0 on Scala 2.12), then waits for an
+   clean Spark distributions (`scripts/smoke/dist.sh`: 4.3.0, 4.2.1, 4.1.4, 4.0.5, 3.5.0 on Scala 2.12), then waits for an
    approval in the `release` environment.
 4. Approve. The `publish` job signs and uploads every matrix row to the Central Portal (`sbt ci-release`,
    `publishSigned` on the root aggregate); the `github-release` job creates the GitHub release with the notes.
