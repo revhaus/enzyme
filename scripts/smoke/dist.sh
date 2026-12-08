@@ -2,7 +2,7 @@
 # Smoke test of a packaged jar on a clean Spark binary distribution (docs/RELEASING.md, release CI):
 #   scripts/smoke/dist.sh <spark-version> <jar> [<dist-dir>]
 # Downloads spark-<v>-bin-hadoop3 into <dist-dir> (default work/spark-dist) unless it is there, from the Apache
-# CDN (current releases) or else archive.apache.org (all releases, often slow), and checks its SHA-512. Feeds
+# CDN, a public mirror or archive.apache.org, and checks it against the SHA-512 published by Apache. Feeds
 # scripts/smoke/quick.scala to spark-shell with the jar via --jars and fails unless the join returns the same row
 # with the extension on and off and the report shows a compact relation.
 set -euo pipefail
@@ -13,14 +13,21 @@ NAME=spark-$V-bin-hadoop3
 if [ ! -d "$NAME" ]; then
   # a cached tarball (nightly CI) skips the download; it is still checked against its SHA-512
   if [ ! -f "$NAME.tgz" ] || [ ! -f "$NAME.tgz.sha512" ]; then
+    # the checksum always comes from Apache (current releases, then the archive), so a mirror cannot change it
+    for BASE in https://downloads.apache.org/spark https://archive.apache.org/dist/spark; do
+      curl -sSfL --connect-timeout 20 --max-time 120 --retry 3 -o "$NAME.tgz.sha512" \
+        "$BASE/spark-$V/$NAME.tgz.sha512" && break
+      rm -f "$NAME.tgz.sha512"
+    done
+    [ -f "$NAME.tgz.sha512" ] || { echo "could not download the SHA-512 of $NAME.tgz from Apache"; exit 1; }
+    # the tarball: the Apache CDN (current releases), a public mirror that keeps old releases, then the archive
+    # (all releases, but often too slow for CI)
     ok=
-    for BASE in https://dlcdn.apache.org/spark https://archive.apache.org/dist/spark; do
-      URL=$BASE/spark-$V/$NAME.tgz
-      if curl -sSfL --connect-timeout 20 --max-time 900 --retry 3 -o "$NAME.tgz" "$URL" &&
-         curl -sSfL --connect-timeout 20 --max-time 60 --retry 3 -o "$NAME.tgz.sha512" "$URL.sha512"; then
+    for BASE in https://dlcdn.apache.org/spark https://repo.huaweicloud.com/apache/spark https://archive.apache.org/dist/spark; do
+      if curl -sSfL --connect-timeout 20 --max-time 900 --retry 3 -o "$NAME.tgz" "$BASE/spark-$V/$NAME.tgz"; then
         ok=1; break
       fi
-      echo "download from $BASE failed, trying the next mirror"; rm -f "$NAME.tgz" "$NAME.tgz.sha512"
+      echo "download from $BASE failed, trying the next mirror"; rm -f "$NAME.tgz"
     done
     [ -n "$ok" ] || { echo "could not download $NAME.tgz"; exit 1; }
   fi
