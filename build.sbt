@@ -6,6 +6,7 @@
 // - `enzyme` (`spark/`): the Spark extension, a project matrix with a Spark axis and a Scala axis; one artifact
 //   per row, `enzyme-spark<major.minor>_<scala binary>`. `spark/src` holds the sources of every Spark version,
 //   `spark/v<major.minor>/src` those of one version (its shim and version-only tests).
+// - `bench` (`bench/`): JMH benchmarks against the Spark 4.1 row (bench/README.md); not part of the product build.
 //
 // sbt ids: core, enzymeSpark43 (Spark 4.3, Scala 2.13), enzymeSpark42 (Spark 4.2, Scala 2.13), enzymeSpark41
 // (Spark 4.1, Scala 2.13), enzymeSpark40 (Spark 4.0, Scala 2.13), enzymeSpark35 (Spark 3.5, Scala 2.13),
@@ -180,6 +181,25 @@ lazy val enzyme = sparkAxes.foldLeft(
     axisValues = Seq(axis, VirtualAxis.jvm),
     settings = sparkRow(axis))
 }
+
+// JMH benchmarks (bench/README.md, scripts/bench/run_jmh.sh) against the Spark 4.1 row. In
+// org.apache.spark.sql.execution.joins.bench because the relations and their builder are private[joins].
+// Not aggregated by `root` and not in `testAll`: the product build and CI never compile it; not published.
+lazy val bench = (project in file("bench"))
+  .dependsOn(enzyme.finder(spark41, VirtualAxis.jvm)(spark41.scalaVersions.head), core)
+  .enablePlugins(JmhPlugin)
+  .settings(
+    pinScalaLibrary,
+    scalaVersion := spark41.scalaVersions.head,
+    name := "enzyme-bench",
+    publish / skip := true,
+    libraryDependencies += "org.apache.spark" %% "spark-sql" % spark41.sparkVersion,
+    // bench/runMain and bench/Jmh/run fork a JVM with Spark's flags; JMH forks inherit them
+    run / fork := true,
+    run / javaOptions ++= sparkJavaOpts ++ Seq("-Xmx6g", "-Xss4m"),
+    Jmh / run / fork := true,
+    Jmh / run / javaOptions ++= sparkJavaOpts ++ Seq("-Xmx6g", "-Xss4m")
+  )
 
 lazy val root = (project in file("."))
   .aggregate(core)
