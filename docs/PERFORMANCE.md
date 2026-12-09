@@ -11,7 +11,8 @@ Measured on a laptop (Apple M2, local mode, AC power, interleaved rounds) and on
 - **Query time.** TPC-DS SF 10, geometric means over per-query medians of 3 rounds: 0.97 of vanilla Spark at the
   default threshold, 0.94 at a 200 MiB threshold (per-query noise on this machine is about +-20%). The largest
   gain is on build sides with many rows per key (q72 at 200 MiB: 323 s -> 51 s with the same plan, where the
-  built-in relation chains duplicates through a large page). Results were identical in all 1,236 runs.
+  built-in relation chains duplicates through a large page; at the default threshold vanilla Spark does not
+  broadcast that side and runs q72 in about 36 s). Results were identical in all 1,236 runs.
 - **Probe speed** (JMH, 100k to 10M unique keys, 10% and 90% hits): string and composite keys 0.28-0.73 of the
   built-in time (string keys at 100k keys and 90% hits: on par); dense and strided long keys 0.10-0.64 up to 1M
   keys (except in cache, below) and on par at 10M; sparse long keys 0.32-0.54 at 1M keys. Misses are faster for every key kind except
