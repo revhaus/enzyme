@@ -125,24 +125,34 @@ also lowers the size that planning sees, so more joins can be broadcast under th
 
 ## Raising the broadcast threshold
 
-Spark's default `spark.sql.autoBroadcastJoinThreshold` (10 MiB) is sized for its own hash relations. With
-Enzyme the same build sides take a quarter to a half of that memory, so a higher threshold is usually worth it:
-more joins become broadcast hash joins instead of shuffles and sort-merge joins.
+Spark's default `spark.sql.autoBroadcastJoinThreshold` (10 MiB) is sized for its own hash relations. Enzyme
+holds the same build sides in a quarter to a half of that memory, so the same memory budget allows a higher
+threshold: more joins become broadcast hash joins instead of shuffles and sort-merge joins.
+
+A reasonable start is a few times the default, for example 50 MB, then raise it while the driver and the
+executors have room:
 
 ```
---conf spark.sql.autoBroadcastJoinThreshold=200MB
+--conf spark.sql.autoBroadcastJoinThreshold=50MB
 ```
 
-On TPC-DS SF 10 (local mode, 8 GiB heap) 200 MiB changed the plans of 34 of 103 queries. Against vanilla Spark
-at the default threshold, Enzyme at 200 MiB took 0.91 of the total time (geometric mean 0.94; 0.75 on the 34
-queries whose plans changed). Vanilla Spark at 200 MiB took 1.48x: build sides with many rows per key, such as
-q72's 14.3 million rows on 102,000 keys, are much slower to probe in Spark's relation (q72: 323 s against 51 s
-with Enzyme and about 36 s for vanilla Spark at the default threshold).
+What to keep in mind:
 
-Size the threshold to the memory you have: broadcast relations are held on the driver and on every executor,
-and a query holds all the relations of a stage at once. At 200 MiB the suite's relations took 5.8 GB with
-Enzyme, against 4.5 GB for vanilla Spark at 10 MiB and 24.8 GB at 200 MiB. Spark's own limits on a broadcast
-still apply.
+- Broadcast relations are held on the driver and on every executor, and a stage holds all its relations at
+  once. Size the threshold to executor memory, not to the data.
+- The threshold is compared with the planner's size estimate, so the same value broadcasts fewer joins as the
+  data grows.
+- Build sides with many rows per key (a large fact table joined on a low-cardinality key) are slow to probe
+  however they are stored, and can be slower as a broadcast than as a sort-merge join. Check the plans of
+  the queries whose joins change.
+- Spark's own limits on a broadcast still apply.
+
+One data point, TPC-DS SF 10 in local mode with an 8 GiB heap, threshold raised to 200 MiB: the plans of 34 of
+103 queries changed. Against vanilla Spark at the default threshold, Enzyme took 0.91 of the total time
+(geometric mean 0.94) and vanilla Spark at 200 MiB took 1.48x, mostly q72, whose build side has 14.3 million
+rows on 102,000 keys (323 s, against 51 s with Enzyme and about 36 s for vanilla Spark at the default
+threshold). The broadcast relations took 5.8 GB with Enzyme, against 4.5 GB for vanilla Spark at 10 MiB and
+24.8 GB at 200 MiB.
 
 ## Configuration
 
