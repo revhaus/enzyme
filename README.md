@@ -18,8 +18,9 @@ TPC-DS SF 10, 103 queries, 1,236 runs, identical results in every run:
 
 - **Memory:** broadcast relations take 0.42 of Spark's at the default 10 MiB threshold and 0.23 at a 200 MiB
   threshold (24.8 GB -> 5.8 GB in total).
-- **Time:** geometric mean 0.97 of vanilla Spark at the default threshold, 0.94 at 200 MiB; q72 at 200 MiB
-  323 s -> 51 s with the same plan.
+- **Time:** geometric mean 0.97 of vanilla Spark at the default threshold, 0.94 at 200 MiB. Raising the
+  threshold to 200 MiB makes vanilla Spark slower in total (1.48x the time at the default threshold, mostly q72:
+  323 s) and Enzyme faster (0.91x; q72 51 s); see [Raising the broadcast threshold](#raising-the-broadcast-threshold).
 
 Methodology, more workloads and the cases where it is slower: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
@@ -121,6 +122,27 @@ The compact relation instead uses:
 The swap is one columnar rule on the broadcast exchange, with and without adaptive query execution. A smaller relation
 also lowers the size that planning sees, so more joins can be broadcast under the same threshold;
 `spark.enzyme.broadcast.planning.builtinSize=true` keeps the plans of vanilla Spark.
+
+## Raising the broadcast threshold
+
+Spark's default `spark.sql.autoBroadcastJoinThreshold` (10 MiB) is sized for its own hash relations. With
+Enzyme the same build sides take a quarter to a half of that memory, so a higher threshold is usually worth it:
+more joins become broadcast hash joins instead of shuffles and sort-merge joins.
+
+```
+--conf spark.sql.autoBroadcastJoinThreshold=200MB
+```
+
+On TPC-DS SF 10 (local mode, 8 GiB heap) 200 MiB changed the plans of 34 of 103 queries. Against vanilla Spark
+at the default threshold, Enzyme at 200 MiB took 0.91 of the total time (geometric mean 0.94; 0.75 on the 34
+queries whose plans changed). Vanilla Spark at 200 MiB took 1.48x: build sides with many rows per key, such as
+q72's 14.3 million rows on 102,000 keys, are much slower to probe in Spark's relation (q72: 323 s against 51 s
+with Enzyme and about 36 s for vanilla Spark at the default threshold).
+
+Size the threshold to the memory you have: broadcast relations are held on the driver and on every executor,
+and a query holds all the relations of a stage at once. At 200 MiB the suite's relations took 5.8 GB with
+Enzyme, against 4.5 GB for vanilla Spark at 10 MiB and 24.8 GB at 200 MiB. Spark's own limits on a broadcast
+still apply.
 
 ## Configuration
 
