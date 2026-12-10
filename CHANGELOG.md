@@ -6,6 +6,8 @@ versions follow [early semantic versioning](https://www.scala-lang.org/blog/2021
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
 ### Fixed
 - Joins against keys with many build rows (hundreds or more per key) could run several times slower in some
   executors. Code on the probe path had branches that only rare data takes: the step to a key's next row when
@@ -48,5 +50,6 @@ First release: the `broadcast` enzyme.
 - Artifacts for Spark 4.3, 4.2, 4.1, 4.0 (Scala 2.13) and 3.5 (Scala 2.13 and 2.12), one jar each with no
   dependency besides Spark.
 
-[Unreleased]: https://github.com/revhaus/enzyme/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/revhaus/enzyme/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/revhaus/enzyme/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/revhaus/enzyme/releases/tag/v0.1.0

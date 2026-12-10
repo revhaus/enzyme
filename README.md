@@ -31,7 +31,7 @@ with it:
 
 ```
 spark-shell \
-  --packages io.github.revhaus:enzyme-spark4.1_2.13:0.1.0 \
+  --packages io.github.revhaus:enzyme-spark4.1_2.13:0.1.1 \
   --conf spark.sql.extensions=io.github.revhaus.enzyme.EnzymeExtensions \
   --conf spark.sql.extendedExplainProviders=io.github.revhaus.enzyme.EnzymeExplainGenerator
 ```
@@ -68,7 +68,7 @@ No Python package: the same jar and settings, given before the JVM starts.
 
 ```
 pyspark \
-  --packages io.github.revhaus:enzyme-spark4.1_2.13:0.1.0 \
+  --packages io.github.revhaus:enzyme-spark4.1_2.13:0.1.1 \
   --conf spark.sql.extensions=io.github.revhaus.enzyme.EnzymeExtensions \
   --conf spark.sql.extendedExplainProviders=io.github.revhaus.enzyme.EnzymeExplainGenerator
 ```
@@ -80,7 +80,7 @@ the builder instead:
 from pyspark.sql import SparkSession
 
 spark = (SparkSession.builder
-         .config("spark.jars.packages", "io.github.revhaus:enzyme-spark4.1_2.13:0.1.0")
+         .config("spark.jars.packages", "io.github.revhaus:enzyme-spark4.1_2.13:0.1.1")
          .config("spark.sql.extensions", "io.github.revhaus.enzyme.EnzymeExtensions")
          .config("spark.sql.extendedExplainProviders", "io.github.revhaus.enzyme.EnzymeExplainGenerator")
          .getOrCreate())
