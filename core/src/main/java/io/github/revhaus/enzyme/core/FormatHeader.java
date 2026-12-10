@@ -15,8 +15,9 @@ public final class FormatHeader {
    * 2: the key of a perfect-hash long relation may be verified from the row ({@link RowKey}).
    * 3: encoded rows ({@link #VALUE_ENCODED}); the relation header in front of this one carries their format.
    * 4: the stride of a dense table ({@link #denseStride}).
+   * 5: the rows of a VALUE_VAR group lie in one arena chunk (see {@link Arena}); the bytes are as in 4.
    */
-  public static final int VERSION = 4;
+  public static final int VERSION = 5;
 
   public static final int KEY_LONG_DENSE = 0;
   public static final int KEY_LONG_MPHF = 1;

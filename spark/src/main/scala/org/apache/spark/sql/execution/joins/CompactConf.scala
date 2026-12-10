@@ -188,7 +188,10 @@ object CompactConf extends Logging {
 
   val ARENA_CHUNK_SIZE = buildConf("arena.chunkSize")
     .doc("Size of one arena chunk (a long[]), a power of two between 64 bytes and 1 GiB. A group head with " +
-      "its first row, and every further row, must fit into one chunk, otherwise Spark's built-in relation is built.")
+      "its first row, and every further row, must fit into one chunk, otherwise Spark's built-in relation is built. " +
+      "When the rows of one key have different sizes and together do not fit into a chunk, that relation's " +
+      "chunks are made large enough for them (up to the larger of this size and 256 MiB; above that, Spark's " +
+      "built-in relation is built).")
     .version("0.1.0")
     .bytesConf(ByteUnit.BYTE)
     .checkValue(

@@ -145,9 +145,12 @@ class CompactRelationSizeSuite extends AnyFunSuite {
       assert(format.sizeInBytes == retained(format), s"stringKey=$stringKey")
       // the small objects of the index (header, layout, arena, tables) are counted as a flat 96 bytes
       assert(math.abs(estimated - shared) <= 256, s"stringKey=$stringKey: estimated $estimated, JOL $shared")
-      // Not counted, like the result row and the iterators of any copy: the per-instance reader. Its size
-      // is bounded by one decoded row.
-      assert(whole - estimated >= format.maxRowBytes && whole - estimated <= format.maxRowBytes + 1024,
+      // Not counted, like the result row and the iterators of any copy: the per-instance reader, and the
+      // decoder it resolves when it is made (shared by the copies; it holds its own copy of the frames of
+      // reference, 8 bytes per column). Bounded by one decoded row and that copy.
+      val decoderBase = 16L + 8L * format.numFields
+      assert(whole - estimated >= format.maxRowBytes &&
+        whole - estimated <= format.maxRowBytes + decoderBase + 1024,
         s"stringKey=$stringKey: instance $whole, estimated $estimated, row ${format.maxRowBytes}")
       assert(relation.asReadOnlyCopy().estimatedSize == estimated)
       assert(javaSer.deserialize[HashedRelation](javaSer.serialize(relation)).estimatedSize == estimated)

@@ -52,6 +52,28 @@ final class TestSupport {
     return result;
   }
 
+  /**
+   * The layout invariant of rows with a length word: the rows of a group lie in one arena chunk (of the
+   * arena's own size, which the build raises for a group larger than the configured chunk).
+   */
+  static void checkVarGroupsInOneChunk(String clue, CompactIndex index) {
+    if (index.layout().valueMode != FormatHeader.VALUE_VAR) {
+      return;
+    }
+    Arena arena = index.arena();
+    ArenaLayout layout = index.layout();
+    int shift = arena.shift();
+    CompactIndex.KeyCursor cursor = index.keyCursor();
+    while (cursor.next()) {
+      long position = cursor.position();
+      long end = layout.groupEnd(arena, position);
+      if ((position >>> shift) != ((end - 1) >>> shift)) {
+        throw new AssertionError(clue + ": the group at " + position + " (ends at " + end
+            + ") crosses a chunk end, chunks of 2^" + shift + " words");
+      }
+    }
+  }
+
   static byte[] serialize(CompactIndex index) throws IOException {
     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
     DataOutputStream out = new DataOutputStream(bytes);

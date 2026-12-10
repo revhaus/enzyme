@@ -18,7 +18,7 @@ package io.github.revhaus.enzyme.core;
  * </pre>
  *
  * The head and the first row are one contiguous unit; every further row is a unit of its own and may start in
- * the next chunk (see {@link Arena#nextUnit}).
+ * the next chunk (see {@link Arena#nextUnit}), except in a VALUE_VAR group, which lies in one chunk.
  */
 public final class ArenaLayout {
   public final int keyMode;
