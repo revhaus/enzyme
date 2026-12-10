@@ -12,6 +12,7 @@ do not compile it, and it is not published.
 | `WideRowProbeBenchmark` | sparse long key with 1 to 17 fixed-width value columns: v2 records (decoded on every hit), rows kept as they are, built-in |
 | `BuildBenchmark` | ms per build from rows generated up front, with `spark.enzyme.broadcast.build.threads` = 1, 2, 4 |
 | `RelationSizes` (a main, not JMH) | `estimatedSize` of the built-in relation (as built and after serialization) and of Enzyme's |
+| `LongGroupsJoin` (a main, not JMH) | wall time of a broadcast join with long groups (1,000 rows per key, or one key larger than an arena chunk) in a local Spark session, see below |
 
 The probe loop makes the calls of the generated join code (`getValue` for unique keys) on a read-only copy of
 the relation and reads two columns of every returned row. It measures throughput: the CPU overlaps the cache
@@ -38,6 +39,22 @@ sbt "bench/runMain org.apache.spark.sql.execution.joins.bench.RelationSizes long
 ```
 
 `sbt "bench/Jmh/run -h"` lists JMH's options; `-lp` lists the parameters of every benchmark.
+
+### Long groups
+
+```
+scripts/bench/long_groups.sh [output dir]     # JVMS=6 HEAP=3g MASTER=local-cluster[2,4,2048] ARGS="shape=skewed ..."
+```
+
+Runs `LongGroupsJoin` in fresh JVMs, one after the other, each JVM (and each executor JVM with `MASTER`) with a
+JFR recording. Two shapes: `grouped` (1,000 rows per key, fixed-width values) and `skewed` (one key larger
+than an arena chunk among single-row keys, a variable-width column). The script prints the wall time of every
+query and lists per JVM the deoptimizations of Enzyme's code. It exits 1 when one of Enzyme's probe path (index
+lookup, relations and their copies, row reader, group iterators, v2 decoders) falls inside a query: that part of
+the probe loop must have no branch or type check that only rare data takes, because a trap taken in the middle
+of a query discards the compiled probe loop the code is inlined into, and the executor may then run the loop
+interpreted for a long time. Query times vary between JVMs with when the JIT compiles the probe loop; compare
+distributions over several JVMs, not single runs.
 
 ## Caveats
 

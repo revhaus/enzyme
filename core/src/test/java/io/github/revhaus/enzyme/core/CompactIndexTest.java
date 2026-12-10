@@ -76,6 +76,7 @@ public class CompactIndexTest {
     CompactIndex copy2 = TestSupport.deserialize(TestSupport.serialize(copy));
     assertArrayEquals(TestSupport.serialize(built), TestSupport.serialize(copy2));
     for (CompactIndex index : new CompactIndex[] {built, copy, copy2}) {
+      TestSupport.checkVarGroupsInOneChunk(clue, index);
       assertEquals(clue, reference.size(), index.numKeys());
       assertEquals(clue, built.sizeInBytes(), index.sizeInBytes());
       for (Map.Entry<Long, List<byte[]>> e : reference.entrySet()) {
@@ -276,6 +277,7 @@ public class CompactIndexTest {
     CompactIndex copy2 = TestSupport.deserialize(TestSupport.serialize(copy));
     assertArrayEquals(TestSupport.serialize(built), TestSupport.serialize(copy2));
     for (CompactIndex index : new CompactIndex[] {built, copy, copy2}) {
+      TestSupport.checkVarGroupsInOneChunk(clue, index);
       assertEquals(clue, reference.size(), index.numKeys());
       for (Map.Entry<ByteBuffer, List<byte[]>> e : reference.entrySet()) {
         long position = TestSupport.lookupBytes(index, e.getKey().array());
@@ -486,10 +488,12 @@ public class CompactIndexTest {
     }
     CompactIndex index = checkLong("chunked", reference, commonMisses(random), o, random);
     Arena arena = index.arena();
+    // rows with a length word: a key with more than 16 words of rows raises the chunk size of the arena
+    assertTrue(arena.shift() > 4 && arena.shift() <= 7);
     assertTrue(arena.chunks().length > 100);
     long used = 0;
     for (long[] chunk : arena.chunks()) {
-      assertTrue(chunk.length <= 16);
+      assertTrue(chunk.length <= 1 << arena.shift());
       used += chunk.length;
     }
     assertEquals(used, arena.usedWords());
@@ -519,6 +523,125 @@ public class CompactIndexTest {
       wide.put(key * 1_000_000_007L, rows);
     }
     checkLong("wide", wide, commonMisses(random), exact, random);
+  }
+
+  @Test
+  public void groupsOfRowsWithALengthWordLieInOneChunk() throws Exception {
+    // 64-word chunks, rows of 1..5 words with a length word: groups of up to maxRows rows
+    for (int variant = 0; variant < 8; variant++) {
+      Random random = new Random(7_000 + variant);
+      boolean large = variant % 2 == 1;
+      boolean dense = variant >= 4;
+      // large: one key with 200 rows (about 600 words, more than a 64-word chunk holds), the others small
+      String clue = "variant=" + variant + " large=" + large + " dense=" + dense;
+      CompactIndexBuilder.Options o = options(6);
+      o.allowStrided = false;
+      o.allowDense = dense;
+      Map<Long, List<byte[]>> longs = new LinkedHashMap<>();
+      Map<ByteBuffer, List<byte[]>> bytes = new LinkedHashMap<>();
+      for (int k = 0; k < 300; k++) {
+        long key = dense ? k : k * 1_000_000_007L;
+        int rows = large && k == 17 ? 200 : 1 + random.nextInt(10);
+        List<byte[]> group = new ArrayList<>();
+        for (int r = 0; r < rows; r++) {
+          group.add(randomRow(random, 8 * random.nextInt(5)));
+        }
+        longs.put(key, group);
+        bytes.put(ByteBuffer.wrap(randomKey(random, 16, 256)), group);
+      }
+      CompactIndex longIndex = checkLong(clue, longs, commonMisses(random), o, random);
+      CompactIndex bytesIndex = checkBytes(clue, bytes, new ArrayList<>(), o, random);
+      for (CompactIndex index : new CompactIndex[] {longIndex, bytesIndex}) {
+        assertEquals(clue, FormatHeader.VALUE_VAR, index.header().valueMode);
+        // the chunk size is raised for the large group only
+        assertEquals(clue, large, index.arena().shift() > 6);
+        assertTrue(clue, index.arena().usableWords() < 2 * 64 * 16);
+        assertTrue(clue, index.arena().chunks().length > (large ? 1 : 20));
+      }
+    }
+  }
+
+  @Test
+  public void aGroupOfRowsWithALengthWordAboveTheChunkCapFallsBack() throws Exception {
+    // 64-word chunks, at most 128-word chunks for a group: a key with 30 rows of 3 or 4 words (with the length word)
+    // (about 107 words) fits after one raise, a key with 50 such rows (about 177) does not
+    for (int rows : new int[] {30, 50}) {
+      CompactIndexBuilder.Options o = options(6);
+      o.maxGroupChunkShift = 7;
+      o.allowDense = false;
+      CompactIndexBuilder builder = new CompactIndexBuilder(true, o);
+      Random random = new Random(rows);
+      for (int i = 0; i < rows; i++) {
+        byte[] row = randomRow(random, (i & 1) == 0 ? 24 : 16);
+        builder.appendLong(7, row, Mem.BYTE_ARRAY_OFFSET, row.length);
+        byte[] other = randomRow(random, 8);
+        builder.appendLong(1000 + i, other, Mem.BYTE_ARRAY_OFFSET, other.length);
+      }
+      try {
+        CompactIndex index = builder.build();
+        assertTrue(rows == 30);
+        assertEquals(7, index.arena().shift());
+        TestSupport.checkVarGroupsInOneChunk("rows=" + rows, index);
+        assertEquals(rows, TestSupport.rows(index, index.lookupLong(7)).size());
+      } catch (BuildFallbackException e) {
+        assertEquals(50, rows);
+        assertEquals("groupTooLarge", e.reason());
+        // the appended rows stay readable for the stock relation
+        assertEquals(2 * rows, replayed(builder));
+      }
+    }
+  }
+
+  /**
+   * A perfect-hash relation (key word and row count in front of each group) with one key of {@code wide} rows of
+   * 16 bytes and {@code narrow} rows of 8 bytes (with their length words 3 and 2 words: the group has 2 + 3 *
+   * wide + 2 * narrow words), and 20 single-row keys.
+   */
+  private static CompactIndex groupOf(int chunkShift, int maxGroupChunkShift, int wide, int narrow)
+      throws BuildFallbackException {
+    CompactIndexBuilder.Options o = options(chunkShift);
+    o.maxGroupChunkShift = maxGroupChunkShift;
+    o.allowDense = false;
+    CompactIndexBuilder builder = new CompactIndexBuilder(true, o);
+    for (int i = 0; i < wide + narrow; i++) {
+      byte[] row = new byte[i < wide ? 16 : 8];
+      row[0] = (byte) i;
+      builder.appendLong(7, row, Mem.BYTE_ARRAY_OFFSET, row.length);
+      if (i < 20) {
+        builder.appendLong(1000 + i, row, Mem.BYTE_ARRAY_OFFSET, 8);
+      }
+    }
+    return builder.build();
+  }
+
+  @Test
+  public void theChunkCapForGroupsOfRowsWithALengthWord() throws Exception {
+    // 64-word chunks, groups up to 128 words (2^7): exactly 128 words fit after one raise
+    CompactIndex fits = groupOf(6, 7, 2, 60);
+    assertEquals(7, fits.arena().shift());
+    assertEquals(128, fits.arena().usableWords());
+    long position = fits.lookupLong(7);
+    assertEquals(128, fits.layout().groupEnd(fits.arena(), position) - position);
+    TestSupport.checkVarGroupsInOneChunk("exactly 128 words", fits);
+    assertEquals(62, TestSupport.rows(fits, position).size());
+    // one word more falls back
+    try {
+      groupOf(6, 7, 1, 62);
+      fail("129 words");
+    } catch (BuildFallbackException e) {
+      assertEquals("groupTooLarge", e.reason());
+    }
+    // a cap below the configured chunk is the configured chunk: no raise at all
+    for (int cap : new int[] {7, 5}) {
+      CompactIndex atChunk = groupOf(7, cap, 2, 60);
+      assertEquals(7, atChunk.arena().shift());
+      try {
+        groupOf(7, cap, 1, 62);
+        fail("129 words in 128-word chunks, cap " + cap);
+      } catch (BuildFallbackException e) {
+        assertEquals("groupTooLarge", e.reason());
+      }
+    }
   }
 
   @Test

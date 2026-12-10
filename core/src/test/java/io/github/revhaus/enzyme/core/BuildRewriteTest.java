@@ -332,7 +332,16 @@ public class BuildRewriteTest {
         o.allowDense = false;
         CompactIndex index = buildAndCheck("dups long=" + longKeys + " rowBytes=" + rowBytes, longKeys, records, o);
         assertTrue(!index.header().unique);
-        assertTrue(index.arena().chunks().length > 1000);
+        if (rowBytes >= 0) {
+          assertTrue(index.arena().chunks().length > 1000);
+        } else {
+          // rows with a length word: the heavy keys (430 to 860 rows each) do not fit into 64-word chunks, so the
+          // relation takes chunks large enough for one heavy key
+          assertEquals(FormatHeader.VALUE_VAR, index.header().valueMode);
+          assertTrue("shift " + index.arena().shift() + " chunks " + index.arena().chunks().length,
+              index.arena().shift() >= 11 && index.arena().shift() <= 13 && index.arena().chunks().length > 10);
+          assertTrue(index.arena().chunks().length > 10);
+        }
       }
     }
   }

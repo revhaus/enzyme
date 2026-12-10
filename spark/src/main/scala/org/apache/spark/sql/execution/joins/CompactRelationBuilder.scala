@@ -90,7 +90,7 @@ private[joins] object CompactBuildConf {
 private[joins] object CompactBuildStats extends OutcomeCounters {
   /** Every outcome the builder can report, for the metrics source. */
   val Outcomes: Seq[String] = Seq("compact", "empty", "allNullKeys", "disabled", "nullAwareDisabled",
-    "keyNotBinaryStable", "minRows", "perfectHash", "arenaTooLarge", "unitTooLarge", "rowKeyMismatch", "bigEndian", "verified",
+    "keyNotBinaryStable", "minRows", "perfectHash", "arenaTooLarge", "unitTooLarge", "groupTooLarge", "rowKeyMismatch", "bigEndian", "verified",
     "keyOnlyNotCanonical", "v2", "v2NotCanonical", "v2NoSaving", "v2TooWide")
 }
 

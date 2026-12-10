@@ -13,6 +13,8 @@ import org.apache.spark.sql.catalyst.expressions.codegen.{CodeAndComment, CodeGe
 import org.apache.spark.sql.enzyme.OutcomeCounters
 import org.apache.spark.unsafe.Platform
 
+import io.github.revhaus.enzyme.core.Mem
+
 /**
  * Rebuilds the `UnsafeRow` bytes of one stored row from its v2 record ([[V2Format]]) and its key.
  *
@@ -27,7 +29,8 @@ abstract class V2Decoder {
    * @param keyBase,keyOff where the stored key bytes of the row are (bytes relations): the first field of
    *                       the key row, its null-bit words are not stored
    * @param out receives the row: null-bit words, one 8-byte slot per column, variable-length parts; at least
-   *            `maxRowBytes` of the format
+   *            `maxRowBytes` of the format and one word more (an empty variable-length key part zeroes a
+   *            word at its place instead of testing for "empty")
    * @return the size of the row in bytes
    */
   def decode(chunk: Array[Long], rec: Long, key: Long, keyBase: AnyRef, keyOff: Long, out: Array[Long]): Int
@@ -95,9 +98,13 @@ private[joins] final class InterpretedV2Decoder(format: V2Format) extends V2Deco
         } else {
           val length = keyWord.toInt
           val padded = (length + 7) & ~7
-          if (padded > 0) out((cursor + padded - 8) >> 3) = 0L
-          Platform.copyMemory(keyBase, keyOff + (keyWord >>> 32) - keyBitsetBytes, out,
-            Platform.LONG_ARRAY_OFFSET + cursor, length)
+          // No test for an empty part (see the generated code): the last word of the padded bytes is zeroed, for
+          // an empty part the spare word at the cursor; and at least one byte is copied (Unsafe.copyMemory
+          // returns early for none), for an empty part from the key's first field onto that zeroed word.
+          val empty = (length - 1) >> 31
+          out((cursor + padded - 8 + ((empty & 1) << 3)) >> 3) = 0L
+          val from = ((keyOff + (keyWord >>> 32) - keyBitsetBytes) & ~empty.toLong) | (keyOff & empty.toLong)
+          Mem.copy(keyBase, from, out, Platform.LONG_ARRAY_OFFSET + cursor, length | (empty & 1))
           out(bitsetWords + f) = (cursor.toLong << 32) | length
           cursor += padded
         }
@@ -119,6 +126,7 @@ private[joins] object V2Decoders extends Logging {
   private val classes = new ConcurrentHashMap[String, GeneratedClass]()
   private val Out = "org.apache.spark.unsafe.Platform.LONG_ARRAY_OFFSET"
   private val P = "org.apache.spark.unsafe.Platform"
+  private val MemClass = "io.github.revhaus.enzyme.core.Mem"
 
   /** Tests only: the generated source is replaced by text that does not compile. */
   @volatile private[joins] var breakCodegenForTests = false
@@ -135,12 +143,15 @@ private[joins] object V2Decoders extends Logging {
       return new InterpretedV2Decoder(format)
     }
     try {
-      var clazz = if (breakCodegenForTests) null else classes.get(format.signature)
+      // not `format.signature`: that would keep the string on the format, which the relation ships and whose
+      // size is counted without it; every reader resolves its decoder, also on the driver
+      val signature = format.signatureText
+      var clazz = if (breakCodegenForTests) null else classes.get(signature)
       if (clazz == null) {
         val code = if (breakCodegenForTests) "this is not Java" else source(format)
         val (compiled, _) = CodeGenerator.compile(new CodeAndComment(code, Map.empty))
         if (classes.size() >= MaxCached) classes.clear()
-        classes.put(format.signature, compiled)
+        classes.put(signature, compiled)
         clazz = compiled
         stats.count("generated")
       } else {
@@ -196,8 +207,10 @@ private[joins] object V2Decoders extends Logging {
              |      long kw = $P.getLong(keyBase, keyOff + ${8L * a}L);
              |      int len = (int) kw;
              |      int pad = (len + 7) & ~7;
-             |      if (pad > 0) $P.putLong(out, $Out + cursor + pad - 8, 0L);
-             |      $P.copyMemory(keyBase, keyOff + (kw >>> 32) - ${format.keyBitsetBytes}L, out, $Out + cursor, len);
+             |      long empty = (long) ((len - 1) >> 31);
+             |      $P.putLong(out, $Out + cursor + pad - 8 + ((empty & 1L) << 3), 0L);
+             |      long from = ((keyOff + (kw >>> 32) - ${format.keyBitsetBytes}L) & ~empty) | (keyOff & empty);
+             |      $MemClass.copy(keyBase, from, out, $Out + cursor, len | (int) (empty & 1L));
              |      $P.putLong(out, $slot, ((long) cursor << 32) | (long) len);
              |      cursor += pad;
              |    }
@@ -261,7 +274,7 @@ private[joins] object V2Decoders extends Logging {
        |  return new GeneratedV2Decoder(references);
        |}
        |
-       |/* ${format.signature} */
+       |/* ${format.signatureText} */
        |final class GeneratedV2Decoder extends org.apache.spark.sql.execution.joins.V2Decoder {
        |  private final long[] base;
        |

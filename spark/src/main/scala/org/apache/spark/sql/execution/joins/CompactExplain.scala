@@ -128,6 +128,9 @@ private[joins] object CompactExplain extends Logging {
     case "perfectHash" => "no perfect hash function was found for the keys"
     case "arenaTooLarge" => "the rows do not fit into the arena"
     case "unitTooLarge" => s"a row (or a key with its first row) is larger than ${CompactConf.ARENA_CHUNK_SIZE.key}"
+    case "groupTooLarge" =>
+      s"the rows (with length words) of one key are larger than the largest arena chunk a relation may take " +
+        s"(the larger of ${CompactConf.ARENA_CHUNK_SIZE.key} and 256 MiB)"
     case "rowKeyMismatch" => "a key read back from its stored row differs from the key"
     case "bigEndian" => "compact relations need a little-endian platform"
     case other => other

@@ -74,6 +74,26 @@ final class RawArena {
     return dry;
   }
 
+  /**
+   * Starts a group of {@code words} words in all: when it fits into a chunk but not into the rest of the
+   * current one, the rest is left unused and the group starts the next chunk.
+   *
+   * @return whether the group fits into one chunk
+   */
+  boolean startGroup(long words) {
+    if (words > usable) {
+      return false;
+    }
+    long index = cursor & mask;
+    if (index != 0 && index + words > usable) {
+      if (!dry) {
+        close((int) (cursor >>> shift));
+      }
+      cursor = (cursor | mask) + 1;
+    }
+    return true;
+  }
+
   /** Position of a unit of {@code words} contiguous words; its chunk is allocated and large enough. */
   long place(long words) throws BuildFallbackException {
     if (words > usable) {

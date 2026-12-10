@@ -127,7 +127,7 @@ trait CompactSessionTestBase extends AnyFunSuite with BeforeAndAfterAll {
   }
 
   protected val FallbackOutcomes: Set[String] = Set("disabled", "nullAwareDisabled", "keyNotBinaryStable",
-    "minRows", "perfectHash", "arenaTooLarge", "unitTooLarge", "rowKeyMismatch", "bigEndian")
+    "minRows", "perfectHash", "arenaTooLarge", "unitTooLarge", "groupTooLarge", "rowKeyMismatch", "bigEndian")
 
   /**
    * Runs the query with the extension enabled and disabled and checks: equal rows; enabled: every hash-join

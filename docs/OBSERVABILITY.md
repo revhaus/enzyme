@@ -17,7 +17,7 @@ spark.sql.extendedExplainProviders=io.github.revhaus.enzyme.EnzymeExplainGenerat
 - after the broadcast has run: whether the compact relation was built (class, index kind `dense` or
   `perfect hash`, how the key is indexed, how the values are kept, keys, rows, size, the estimated size of
   Spark's built-in relation for the same rows, build time), or Spark's built-in relation with the fallback
-  reason (`minRows`, `perfectHash`, `arenaTooLarge`, ...);
+  reason (`minRows`, `perfectHash`, `arenaTooLarge`, `unitTooLarge`, `groupTooLarge`, ...);
 - before it has run: `compact mode; not built yet` (without AQE) or `pending` (with AQE the mode is swapped
   when the broadcast stage is created), with how the key will be indexed;
 - when the exchange was not swapped: why (`spark.enzyme.broadcast.enabled=false`, the extension not
@@ -66,7 +66,7 @@ Build time is Spark's own `time to build` of the exchange, which times exactly t
 
 The driver registers a metrics source named `enzyme`. The `broadcast` feature reports gauges
 `broadcast.build.<outcome>` (how each build ended: `compact`, `empty`, `allNullKeys`, `v2`, or a fallback
-reason such as `minRows`, `perfectHash`, `arenaTooLarge`) and `broadcast.rule.<swapped|missed|error>`.
+reason such as `minRows`, `perfectHash`, `arenaTooLarge`, `unitTooLarge`, `groupTooLarge`) and `broadcast.rule.<swapped|missed|error>`.
 `missed` counts broadcast exchanges the rule could not reach; each of the first 20 also logs a warning with
 the plan.
 

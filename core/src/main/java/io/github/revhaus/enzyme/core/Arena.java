@@ -18,6 +18,11 @@ import java.util.Arrays;
  * fit into the rest of a chunk, the writer leaves the rest unused and starts the next chunk. A sequential
  * reader finds that out without any marker: a unit start whose index equals the chunk's length continues at
  * the next chunk ({@link #nextUnit}).
+ *
+ * The rows of a group with a length word before every row (VALUE_VAR) lie in one chunk: such a group that does
+ * not fit into the rest of a chunk starts the next one, and a relation with a group larger than the configured
+ * chunk is built with chunks large enough for it ({@link #shift()} is per arena). Groups of rows of one size may
+ * continue in the next chunk(s), row by row.
  */
 public final class Arena {
   /** Default chunk: 2^22 words = 32 MiB. */
@@ -46,6 +51,18 @@ public final class Arena {
 
   public int shift() {
     return shift;
+  }
+
+  /**
+   * Words a chunk may hold (see {@link Placer}): a unit that would end behind this index starts the next
+   * chunk at word 0.
+   */
+  public long usableWords() {
+    return usableWords(shift);
+  }
+
+  static long usableWords(int shift) {
+    return shift >= HEADER_SLACK_MIN_SHIFT ? (1L << shift) - 2 : 1L << shift;
   }
 
   public long word(long position) {

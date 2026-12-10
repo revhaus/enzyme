@@ -69,6 +69,13 @@ public final class CompactIndexBuilder {
     public double alpha = MphfBuilder.DEFAULT_ALPHA;
     /** Attempts with a new hash seed before giving up. */
     public int maxSeeds = 8;
+    /**
+     * Rows with a length word: the largest chunk (a power of two of 8-byte words) a relation may take so that
+     * the rows of each key lie in one chunk; a key with more rows falls back ({@code groupTooLarge}). 25 = 256
+     * MiB: larger contiguous arrays on the driver and every executor risk failing humongous allocations.
+     * Never below {@link #chunkShift}.
+     */
+    public int maxGroupChunkShift = 25;
     /** Upper bound of the arena address space in words (at most 2^32); lowered only by tests. */
     public long maxArenaWords = 1L << 32;
     /** Tests only: hashes of the first {@code weakSeeds} seeds are ANDed with this mask to force collisions. */
@@ -1013,6 +1020,26 @@ public final class CompactIndexBuilder {
     }
   }
 
+  /**
+   * Set by {@link #writeGroups}: the words of the largest group of rows with a length word that does not fit
+   * into one chunk of the target arena; 0 = every such group fits.
+   */
+  private long largestSplitGroup;
+
+  /** Row length of the unit at {@code position} of the arrival-order arena, without touching the {@code u*} fields. */
+  private int rowLength(long position) {
+    long[] chunk = raw.chunks[(int) (position >>> shift)];
+    int index = (int) (position & mask);
+    if (!rawVar) {
+      return row0Bytes;
+    }
+    if (longKeys) {
+      return (int) chunk[index + (rawKey ? 1 : 0)];
+    }
+    int keyLength = rawMeta ? (int) (chunk[index++] >>> 32) : key0Bytes;
+    return (int) chunk[index + (int) Mem.words(keyLength)];
+  }
+
   /** Groups whose rows are fetched ahead of the group being written, see {@link #writeGroups}. */
   private static final int AHEAD = 64;
   /** Receives what the look-ahead reads, so that the reads are not optimised away. */
@@ -1036,10 +1063,31 @@ public final class CompactIndexBuilder {
     int[] order = RadixPairs.sortIndexed(oldest, distinct, options.threads).payload;
     oldest = null;
     trace("order");
-    RawArena dry = new RawArena(shift, options.maxArenaWords, 0, true, null);
-    writeGroups(dry, header, null, g, order, positions);
+    // Rows with a length word: every group lies in one chunk (the reader walks it without a chunk test), so
+    // when one group is larger than a chunk the whole arena takes chunks large enough for it.
+    int targetShift = shift;
+    RawArena dry;
+    while (true) {
+      largestSplitGroup = 0;
+      dry = new RawArena(targetShift, options.maxArenaWords, 0, true, null);
+      writeGroups(dry, header, null, g, order, positions);
+      if (largestSplitGroup == 0) {
+        break;
+      }
+      int maxShift = Math.max(shift, options.maxGroupChunkShift);
+      int needed = targetShift;
+      while (needed <= maxShift && Arena.usableWords(needed) < largestSplitGroup) {
+        needed++;
+      }
+      if (needed > maxShift) {
+        throw new BuildFallbackException("groupTooLarge", "the rows of one key take " + (largestSplitGroup * 8)
+            + " bytes, more than the largest arena chunk a relation may take, " + (Arena.usableWords(maxShift) * 8)
+            + " bytes");
+      }
+      targetShift = needed;
+    }
     trace("dryRun");
-    RawArena target = new RawArena(shift, options.maxArenaWords, 0, false, dry.usedPerChunk());
+    RawArena target = new RawArena(targetShift, options.maxArenaWords, 0, false, dry.usedPerChunk());
     writeGroups(target, header, encode == null ? null : encode.resolve(), g, order, positions);
     return target.toArena();
   }
@@ -1051,6 +1099,7 @@ public final class CompactIndexBuilder {
     boolean storedKey = header.keyMode == FormatHeader.KEY_LONG_MPHF && header.rowKey == null;
     boolean hasMeta = bytes && (!header.unique || header.fixedKeyBytes < 0);
     boolean hasCount = !bytes && !header.unique;
+    boolean lengthWords = storeRows && header.valueMode == FormatHeader.VALUE_VAR;
     int[] rows = g.rows;
     // The rows of a group lie anywhere in the old arena. A short loop reads the first word of every row of
     // the next AHEAD groups before they are handled: its cache misses overlap, where the long loop below
@@ -1091,10 +1140,20 @@ public final class CompactIndexBuilder {
         int keyWords = bytes ? (int) Mem.words(uKeyLength) : 0;
         int headWords = bytes ? (hasMeta ? 1 : 0) + keyWords : (storedKey ? 1 : 0) + (hasCount ? 1 : 0);
         int unitWords = headWords + (storeRows ? rowUnitWords(header, uRowLength) : 0);
+        if (lengthWords && count > 1) {
+          // the group starts the next chunk when it does not fit into the rest of this one
+          long groupWords = unitWords;
+          for (int r = first - 1; r >= start; r--) {
+            groupWords += 1 + Mem.words(rowLength(positions[rows[r]] & 0xFFFFFFFFL));
+          }
+          if (!target.startGroup(groupWords)) {
+            largestSplitGroup = Math.max(largestSplitGroup, groupWords);
+          }
+        }
         long position = target.place(unitWords);
         if (write && unitWords > 0) {
-          long[] chunk = target.chunks[(int) (position >>> shift)];
-          int index = (int) (position & mask);
+          long[] chunk = target.chunks[(int) (position >>> target.shift)];
+          int index = (int) (position & target.mask);
           if (bytes) {
             if (hasMeta) {
               chunk[index++] = ((long) uKeyLength << 32) | count;
@@ -1123,7 +1182,8 @@ public final class CompactIndexBuilder {
             int rowWords = rowUnitWords(header, uRowLength);
             long rowPosition = target.place(rowWords);
             if (write && rowWords > 0) {
-              writeRow(header, encode, target.chunks[(int) (rowPosition >>> shift)], (int) (rowPosition & mask));
+              writeRow(header, encode, target.chunks[(int) (rowPosition >>> target.shift)],
+                  (int) (rowPosition & target.mask));
             }
           }
         }
