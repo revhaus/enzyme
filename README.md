@@ -93,7 +93,7 @@ The builder only helps when it starts the JVM. Where a JVM or a session already 
 ## Supported versions
 
 One artifact per Spark minor version and Scala version, with no dependency besides Spark; it runs on any patch
-of its line. Open-source Spark only (vendor runtimes such as Databricks are not checked).
+of its line. Open-source Spark only (Databricks Runtime is not supported).
 
 | Spark | Scala | Artifact | Java (runtime) | Explain provider |
 |---|---|---|---|---|
@@ -182,7 +182,7 @@ Details: [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md).
 
 ## Known limitations
 
-- Large sparse 64-bit keys (random ids, hashes, 10M+ distinct): probes 1.5-2.3x slower than Spark's relation.
+- Large sparse 64-bit keys (random ids, hashes, 10M+ distinct): probes 1.2-1.5x slower than Spark's relation.
 - Wide fixed-width rows with a long key: each hit decodes the record (17 columns: +22 ns at 1M rows); see
   `values.v2.longKey.maxColumns`.
 - Long keys between 30% and 3% density use the perfect hash, slower than a dense table would be at 10M keys.
