@@ -1,0 +1,292 @@
+/*
+ * Copyright 2026 Artem Kupchinskiy
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package org.apache.spark.sql.enzyme.asof
+
+import org.apache.spark.internal.Logging
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, EqualTo, Expression, GreaterThan,
+  GreaterThanOrEqual, If, LessThan, LessThanOrEqual, Literal, Not, PredicateHelper, RowOrdering,
+  SubqueryExpression}
+import org.apache.spark.sql.catalyst.plans.{AsOfJoinDirection, Backward, Forward, Inner, JoinType, LeftOuter,
+  Nearest}
+import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, BinaryNode, BROADCAST, Filter, LogicalPlan,
+  ResolvedHint, Statistics, UnaryNode}
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
+import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
+import org.apache.spark.sql.execution.adaptive.{BroadcastQueryStageExec, LogicalQueryStage}
+import org.apache.spark.sql.execution.joins.{AsOfLong, AsOfShims}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DataType, DateType, DecimalType,
+  IntegerType, LongType, ShortType, StringType, TimestampNTZType, TimestampType}
+
+/**
+ * Enzyme's as-of join: for every left row, the right row with the same `leftKeys` / `rightKeys` values that is
+ * closest in `leftAsOf` / `rightAsOf` in the given direction; at most one output row per left row
+ * (the contract of the running Spark version's `Dataset.joinAsOf`). Spark's optimizer does not know the node, so `RewriteAsOfJoin` does
+ * not touch it.
+ *
+ * The decomposed fields drive the scan (which right row is the candidate); Spark's own `asOfCondition` is
+ * kept and evaluated on the candidate (it holds the tolerance bounds and the exact-match rule as the running
+ * Spark version defines them), and `orderExpression` (the distance) decides between the two candidates of
+ * `Nearest`.
+ *
+ * @param leftKeys / rightKeys the equality keys; a NULL in any of them never matches. Empty: no key, every
+ *                             right row is a candidate of every left row
+ * @param allowExactMatches false: a right row with `rightAsOf = leftAsOf` is not a match
+ * @param hasTolerance for display only (the bounds are in `asOfCondition`)
+ * @param leftCondition left outer only: the join condition's conjuncts over left columns; a left row for
+ *                      which it is not true has no match (and is kept with NULLs)
+ * @param rightBroadcastHint the right side carried a broadcast hint when the join was captured
+ */
+case class EnzymeAsOfJoin(
+    left: LogicalPlan,
+    right: LogicalPlan,
+    leftKeys: Seq[Expression],
+    rightKeys: Seq[Expression],
+    leftAsOf: Expression,
+    rightAsOf: Expression,
+    direction: AsOfJoinDirection,
+    allowExactMatches: Boolean,
+    hasTolerance: Boolean,
+    asOfCondition: Expression,
+    orderExpression: Expression,
+    joinType: JoinType,
+    leftCondition: Option[Expression] = None,
+    rightBroadcastHint: Boolean = false) extends BinaryNode {
+
+  require(joinType == Inner || joinType == LeftOuter, s"Unsupported as-of join type $joinType")
+
+  override def output: Seq[Attribute] = joinType match {
+    case LeftOuter => left.output ++ right.output.map(_.withNullability(true))
+    case _ => left.output ++ right.output
+  }
+
+  override def maxRows: Option[Long] = left.maxRows
+
+  /**
+   * At most one row per left row (the default for an unknown binary node is the product of the children).
+   * Row count: the left side's, an upper bound for an inner join.
+   */
+  override def stats: Statistics = statsCache.getOrElse {
+    val l = left.stats
+    val leftRowSize = EstimationUtils.getSizePerRow(left.output)
+    val size = (l.sizeInBytes * EstimationUtils.getSizePerRow(output) / leftRowSize).max(BigInt(1))
+    val s = Statistics(sizeInBytes = size, rowCount = l.rowCount)
+    statsCache = Some(s)
+    s
+  }
+
+  override protected def withNewChildrenInternal(newLeft: LogicalPlan, newRight: LogicalPlan): EnzymeAsOfJoin =
+    copy(left = newLeft, right = newRight)
+}
+
+/**
+ * Replaces Spark's `AsOfJoin` with [[EnzymeAsOfJoin]] when `spark.enzyme.asof.enabled` is on and the shape is
+ * supported; any other `AsOfJoin` is left untouched and runs as Spark's `RewriteAsOfJoin` subquery.
+ *
+ * Supported: a batch plan; the as-of operands are deterministic, one per side, of an integral, decimal, date
+ * or timestamp type; every conjunct of the join condition is one of
+ *  - `left expr = right expr` over a key type below: an equality key (none is allowed when the
+ *    right side goes to the broadcast operator: one group; not captured when it would be shuffled, which
+ *    would put the join on one partition);
+ *  - a predicate over right columns only (or no column): a `Filter` below the right side. Spark's plan
+ *    filters the right rows by the condition before it picks the closest one, which is the as-of join over
+ *    the filtered right side;
+ *  - a predicate over left columns only: a left row that fails it has no candidate, so an inner join filters
+ *    the left side and a left outer join keeps the row without a match ([[EnzymeAsOfJoin.leftCondition]]).
+ * Not captured: a conjunct over both sides that is not such an equality (the closest row that satisfies it
+ * may be any row back, which needs a buffered scan), `<=>` keys, float / double keys or as-of values (NaN
+ * and -0.0 rules), collated strings, streaming, Spark 4.3+ SQL ASOF JOIN.
+ */
+case class CaptureAsOfJoin(session: SparkSession) extends Rule[LogicalPlan] with PredicateHelper with Logging {
+
+  override def apply(plan: LogicalPlan): LogicalPlan =
+    if (!AsOfConf.enabled(session.sessionState.conf)) plan
+    else plan.resolveOperatorsUp {
+      case j: AsOfJoin if j.resolved =>
+        CaptureAsOfJoin.capture(j, session.sessionState.conf) match {
+          case Right(node) => node
+          case Left(reason) =>
+            logDebug(s"enzyme asof: AsOfJoin kept ($reason)")
+            j
+        }
+    }
+}
+
+object CaptureAsOfJoin extends PredicateHelper {
+
+  /** Types whose equality is the equality of their hash-partitioning and ordering (no NaN, -0.0, collation). */
+  private def keyTypeSupported(dt: DataType): Boolean = dt match {
+    case BooleanType | ByteType | ShortType | IntegerType | LongType | DateType | TimestampType |
+         TimestampNTZType | BinaryType => true
+    case _: DecimalType => true
+    // the default (UTF8_BINARY) string type only: a collated StringType is not equal to the object
+    case s: StringType => s == StringType
+    case _ => false
+  }
+
+  private def asOfTypeSupported(dt: DataType): Boolean = dt match {
+    case ByteType | ShortType | IntegerType | LongType | DateType | TimestampType | TimestampNTZType => true
+    case _: DecimalType => true
+    case _ => false
+  }
+
+  private def plain(e: Expression): Boolean = e.deterministic && !SubqueryExpression.hasSubquery(e)
+
+  /** The Enzyme node, or why this `AsOfJoin` stays with Spark. */
+  def capture(j: AsOfJoin, conf: SQLConf): Either[String, EnzymeAsOfJoin] = {
+    val leftSet = j.left.outputSet
+    val rightSet = j.right.outputSet
+    def onLeft(e: Expression): Boolean = e.references.nonEmpty && e.references.subsetOf(leftSet)
+    def onRight(e: Expression): Boolean = e.references.nonEmpty && e.references.subsetOf(rightSet)
+
+    // Spark 4.3+ SQL ASOF JOIN (match condition, USING columns, Spark's own sort-merge operator) stays with Spark
+    if (!AsOfShims.isDataFrameAsOfJoin(j)) return Left("SQL ASOF JOIN")
+    if (j.isStreaming) return Left("streaming plan")
+    if (j.joinType != Inner && j.joinType != LeftOuter) return Left(s"join type ${j.joinType}")
+    if (!plain(j.asOfCondition) || !plain(j.orderExpression)) return Left("non-deterministic as-of expression")
+
+    // direction, exactness and the two operands, from the shapes `AsOfJoin.apply` builds (the analyzer may
+    // have added casts around the operands and replaced Subtract by a datetime difference, so the operands are
+    // read from the comparisons, not from the subtraction)
+    val hasTolerance = j.toleranceAssertion.isDefined
+    val shape: Option[(AsOfJoinDirection, Boolean, Expression, Expression)] = j.orderExpression match {
+      case If(GreaterThan(l, r), _, _) =>
+        val exact = (hasTolerance, j.asOfCondition) match {
+          case (false, Literal.TrueLiteral) => Some(true)
+          case (false, Not(EqualTo(a, b))) if a.semanticEquals(l) && b.semanticEquals(r) => Some(false)
+          case (true, And(_: GreaterThanOrEqual, _: LessThanOrEqual)) => Some(true)
+          case (true, And(Not(EqualTo(a, b)), And(_: GreaterThan, _: LessThan)))
+            if a.semanticEquals(l) && b.semanticEquals(r) => Some(false)
+          case _ => None
+        }
+        exact.map(e => (Nearest, e, l, r))
+      case _ =>
+        val base = j.asOfCondition match {
+          case And(b, _) if hasTolerance => b
+          case b => b
+        }
+        base match {
+          case GreaterThanOrEqual(l, r) => Some((Backward, true, l, r))
+          case GreaterThan(l, r) => Some((Backward, false, l, r))
+          case LessThanOrEqual(l, r) => Some((Forward, true, l, r))
+          case LessThan(l, r) => Some((Forward, false, l, r))
+          case _ => None
+        }
+    }
+    val (direction, exact, leftAsOf, rightAsOf) = shape.getOrElse(return Left("unknown as-of condition shape"))
+    if (!onLeft(leftAsOf) || !onRight(rightAsOf)) return Left("as-of operands are not one per side")
+    if (leftAsOf.dataType != rightAsOf.dataType || !asOfTypeSupported(leftAsOf.dataType)) {
+      return Left(s"as-of type ${leftAsOf.dataType.simpleString} / ${rightAsOf.dataType.simpleString}")
+    }
+    if (direction == Nearest && !RowOrdering.isOrderable(j.orderExpression.dataType)) {
+      return Left(s"distance type ${j.orderExpression.dataType.simpleString}")
+    }
+
+    val keys = Seq.newBuilder[(Expression, Expression)]
+    val rightOnly = Seq.newBuilder[Expression]
+    val leftOnly = Seq.newBuilder[Expression]
+    j.condition.toSeq.flatMap(splitConjunctivePredicates).foreach {
+      case EqualTo(a, b) if onLeft(a) && onRight(b) => keys += ((a, b))
+      case EqualTo(b, a) if onLeft(a) && onRight(b) => keys += ((a, b))
+      case c if plain(c) && c.references.subsetOf(rightSet) => rightOnly += c
+      case c if plain(c) && c.references.subsetOf(leftSet) => leftOnly += c
+      case _ => return Left("a join condition over both sides that is not a left = right equality")
+    }
+    val (leftKeys, rightKeys) = keys.result().unzip
+    if (!(leftKeys ++ rightKeys).forall(plain)) return Left("non-deterministic key")
+    leftKeys.zip(rightKeys).find { case (a, b) => a.dataType != b.dataType || !keyTypeSupported(a.dataType) }
+      .foreach { case (a, _) => return Left(s"key type ${a.dataType.simpleString}") }
+
+    val right = rightOnly.result().reduceOption(And).map(Filter(_, j.right)).getOrElse(j.right)
+    // Without a key the shuffled operator would run on one partition: such a join is captured only when its
+    // right side goes to the broadcast operator, else Spark keeps it.
+    if (leftKeys.isEmpty && !broadcastable(right, rightAsOf.dataType, broadcastHint(j.right), conf)) {
+      return Left("no equality key and the right side is not broadcast")
+    }
+    val leftPredicate = leftOnly.result().reduceOption(And)
+    val (left, leftCondition) = j.joinType match {
+      case Inner => (leftPredicate.map(Filter(_, j.left)).getOrElse(j.left), None)
+      case _ => (j.left, leftPredicate)
+    }
+    Right(EnzymeAsOfJoin(left, right, leftKeys, rightKeys, leftAsOf, rightAsOf, direction, exact,
+      hasTolerance, j.asOfCondition, j.orderExpression, j.joinType, leftCondition, broadcastHint(j.right)))
+  }
+
+  /**
+   * Whether the broadcast operator takes a right side: the switch is on, the as-of type has a long form, and
+   * the side is hinted or below `spark.sql.autoBroadcastJoinThreshold` (estimated size).
+   */
+  private[asof] def broadcastable(right: LogicalPlan, asOfType: DataType, hint: Boolean, conf: SQLConf): Boolean =
+    conf.getConf(AsOfConf.BROADCAST_ENABLED) && AsOfLong.supported(asOfType) && {
+      val threshold = conf.autoBroadcastJoinThreshold
+      hint || (threshold >= 0 && right.stats.sizeInBytes <= threshold)
+    }
+
+  /** A broadcast hint on the plan, as Spark collects join hints: through unary nodes. */
+  private def broadcastHint(plan: LogicalPlan): Boolean = plan match {
+    case h: ResolvedHint => h.hints.strategy.contains(BROADCAST) || broadcastHint(h.child)
+    case u: UnaryNode => broadcastHint(u.child)
+    case _ => false
+  }
+}
+
+/**
+ * `Filter` over an as-of join: the leading deterministic conjuncts that read only left columns move below the
+ * join (every left row gives at most one output row with its left columns unchanged, for inner and left
+ * outer). Predicates on right columns must stay above: below the join they would change which right row is
+ * the closest.
+ */
+object PushLeftFilterThroughAsOfJoin extends Rule[LogicalPlan] with PredicateHelper {
+  override def apply(plan: LogicalPlan): LogicalPlan = plan.transformUp {
+    case f @ Filter(condition, j: EnzymeAsOfJoin) =>
+      val (candidates, nonDeterministic) = splitConjunctivePredicates(condition).span(_.deterministic)
+      val (push, stay) = candidates.partition { p =>
+        p.references.nonEmpty && p.references.subsetOf(j.left.outputSet) && !SubqueryExpression.hasSubquery(p)
+      }
+      if (push.isEmpty) f
+      else {
+        val pushed = j.copy(left = Filter(push.reduce(And), j.left))
+        (stay ++ nonDeterministic).reduceOption(And).map(Filter(_, pushed)).getOrElse(pushed)
+      }
+  }
+}
+
+/**
+ * Plans [[EnzymeAsOfJoin]]: the broadcast operator when the right side is small (below
+ * `spark.sql.autoBroadcastJoinThreshold`, or hinted) and its as-of type has a long form, else the shuffled
+ * sort-merge operator (a join without an equality key is always the broadcast operator). Under adaptive
+ * execution the strategy runs again on the plan with finished stages: a right side that already is a
+ * broadcast stage stays a broadcast; any other right side is decided again by the same rule, on the stage's
+ * statistics.
+ */
+case class AsOfJoinStrategy(session: SparkSession) extends SparkStrategy {
+  override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
+    case j: EnzymeAsOfJoin =>
+      val conf = session.sessionState.conf
+      val ties = conf.getConf(AsOfConf.TIES)
+      val broadcast = j.right match {
+        // a join without a key was captured only because its right side is broadcast (CaptureAsOfJoin); it
+        // stays a broadcast even when the size estimate changes at a re-plan
+        case _ if j.leftKeys.isEmpty => true
+        // under adaptive execution a right side that already is a broadcast stage stays one
+        case stage: LogicalQueryStage if stage.physicalPlan.isInstanceOf[BroadcastQueryStageExec] => true
+        case right => CaptureAsOfJoin.broadcastable(right, j.rightAsOf.dataType, j.rightBroadcastHint, conf)
+      }
+      val exec =
+        if (broadcast) {
+          EnzymeBroadcastAsOfJoinExec(j.leftKeys, j.rightKeys, j.leftAsOf, j.rightAsOf, j.direction,
+            j.allowExactMatches, j.hasTolerance, j.asOfCondition, j.orderExpression, j.leftCondition, j.joinType,
+            ties, planLater(j.left), planLater(j.right))
+        } else {
+          EnzymeAsOfJoinExec(j.leftKeys, j.rightKeys, j.leftAsOf, j.rightAsOf, j.direction, j.allowExactMatches,
+            j.hasTolerance, j.asOfCondition, j.orderExpression, j.leftCondition, j.joinType, ties,
+            planLater(j.left), planLater(j.right))
+        }
+      exec :: Nil
+    case _ => Nil
+  }
+}

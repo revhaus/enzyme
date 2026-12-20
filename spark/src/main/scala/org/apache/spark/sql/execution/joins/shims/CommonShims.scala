@@ -13,6 +13,7 @@ import org.apache.spark.errors.SparkCoreErrors
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Expression, PlanExpression}
+import org.apache.spark.sql.catalyst.plans.logical.AsOfJoin
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{ApplyColumnarRulesAndInsertTransitions, ReusedSubqueryExec, SparkPlan}
@@ -210,6 +211,8 @@ private[joins] abstract class CommonShims extends SparkShims {
   }
 
   override def ensureRequirements(plan: SparkPlan): SparkPlan = EnsureRequirements()(plan)
+
+  override def isDataFrameAsOfJoin(join: AsOfJoin): Boolean = join.productArity == 7
 
   override def applyColumnarRules(session: SparkSession, plan: SparkPlan): SparkPlan =
     ApplyColumnarRulesAndInsertTransitions(session.sessionState.columnarRules, outputsColumnar = false)(plan)
