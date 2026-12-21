@@ -9,8 +9,8 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{And, Attribute, EqualTo, Expression, GreaterThan,
   GreaterThanOrEqual, If, LessThan, LessThanOrEqual, Literal, Not, PredicateHelper, RowOrdering,
   SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.{AsOfJoinDirection, Backward, Forward, Inner, JoinType, LeftOuter,
-  Nearest}
+import org.apache.spark.sql.catalyst.plans.{AsOfJoinDirection, Backward, Forward, Inner, InnerLike, JoinType,
+  LeftOuter, Nearest}
 import org.apache.spark.sql.catalyst.optimizer.JoinSelectionHelper
 import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, BinaryNode, Filter, HintInfo, JoinHint, LogicalPlan,
   ResolvedHint, Statistics, UnaryNode}
@@ -207,7 +207,7 @@ object CaptureAsOfJoin extends PredicateHelper with JoinSelectionHelper {
     val hint = JoinHint(strategyHint(j.left), strategyHint(j.right))
     // Without a key the shuffled operator would run on one partition: such a join is captured only when its
     // right side goes to the broadcast operator, else Spark keeps it.
-    if (leftKeys.isEmpty && !broadcastable(right, rightAsOf.dataType, hint, keyed = false, conf)) {
+    if (leftKeys.isEmpty && !broadcastable(right, rightAsOf.dataType, hint, j.joinType, keyed = false, conf)) {
       return Left("no equality key and the right side is not broadcast")
     }
     val leftPredicate = leftOnly.result().reduceOption(And)
@@ -221,20 +221,38 @@ object CaptureAsOfJoin extends PredicateHelper with JoinSelectionHelper {
 
   /**
    * Whether the broadcast operator takes a right side: the switch is on, the as-of type has a long form, and
-   * Spark's `JoinSelection` would broadcast the right side of an equi-join with these hints:
+   * Spark's `JoinSelection` (3.5 to 4.3 alike) would broadcast the right side of an equi-join with these hints:
    *  - a `BROADCAST` hint on the right side: broadcast, whatever its size;
-   *  - else a `SHUFFLE_MERGE` hint on either side, or a `NO_BROADCAST_HASH` hint on the right side: shuffled;
-   *  - else by size: at most `spark.sql.autoBroadcastJoinThreshold` on the estimate, and under adaptive
-   *    execution, on a finished stage's runtime statistics, at most `spark.sql.adaptive.autoBroadcastJoinThreshold`
+   *  - else a strategy hint Spark applies before the sizes keeps the join shuffled: `SHUFFLE_MERGE` on either
+   *    side, `SHUFFLE_HASH` on a side that can build the hash table for the join type (either side for inner
+   *    and left outer), `SHUFFLE_REPLICATE_NL` on either side of an inner join (Spark's cartesian product);
+   *  - else by size, unless the right side has a `NO_BROADCAST_HASH` hint: at most
+   *    `spark.sql.autoBroadcastJoinThreshold` on the estimate, and under adaptive execution, on a finished
+   *    stage's runtime statistics, at most `spark.sql.adaptive.autoBroadcastJoinThreshold`
    *    (`spark.sql.autoBroadcastJoinThreshold` when that is not set).
-   * A join without an equality key (`keyed` false) is no equi-join: as in Spark, only the `BROADCAST` hint and
-   * the size count.
+   * A `SHUFFLE_REPLICATE_NL` hint on a left outer join does not apply in Spark (no cartesian product for it):
+   * the size decides. A join without an equality key (`keyed` false) is no equi-join: as in Spark, the
+   * `BROADCAST` hint, then `SHUFFLE_REPLICATE_NL` on an inner join, then the size count.
+   * The checks are Spark's own `JoinSelectionHelper`.
    */
-  private[asof] def broadcastable(right: LogicalPlan, asOfType: DataType, hint: JoinHint, keyed: Boolean,
-      conf: SQLConf): Boolean =
+  private[asof] def broadcastable(right: LogicalPlan, asOfType: DataType, hint: JoinHint, joinType: JoinType,
+      keyed: Boolean, conf: SQLConf): Boolean =
     conf.getConf(AsOfConf.BROADCAST_ENABLED) && AsOfLong.supported(asOfType) && (
       hintToBroadcastRight(hint) ||
-        !(keyed && (hintToSortMergeJoin(hint) || hintToNotBroadcastRight(hint))) && canBroadcastBySize(right, conf))
+        !shuffleHinted(hint, joinType, keyed) && canBroadcastBySize(right, conf) &&
+          !(if (keyed) hintToNotBroadcastRight(hint) else hintToNotBroadcastAndReplicateRight(hint)))
+
+  /**
+   * A strategy hint that Spark's `JoinSelection` applies after a broadcast hint and before the sizes: a sort-merge
+   * or shuffled hash join for an equi-join, a cartesian product for an inner join.
+   */
+  private def shuffleHinted(hint: JoinHint, joinType: JoinType, keyed: Boolean): Boolean = {
+    val cartesian = hintToShuffleReplicateNL(hint) && joinType.isInstanceOf[InnerLike] &&
+      !hintToNotBroadcastAndReplicate(hint)
+    cartesian || keyed && (hintToSortMergeJoin(hint) ||
+      hintToShuffleHashJoinLeft(hint) && canBuildShuffledHashJoinLeft(joinType) ||
+      hintToShuffleHashJoinRight(hint) && canBuildShuffledHashJoinRight(joinType))
+  }
 
   /**
    * The join strategy hint of one side, as Spark collects it: through hint and unary nodes, the outermost
@@ -288,7 +306,8 @@ case class AsOfJoinStrategy(session: SparkSession) extends SparkStrategy {
         case _ if j.leftKeys.isEmpty => true
         // under adaptive execution a right side that already is a broadcast stage stays one
         case stage: LogicalQueryStage if stage.physicalPlan.isInstanceOf[BroadcastQueryStageExec] => true
-        case right => CaptureAsOfJoin.broadcastable(right, j.rightAsOf.dataType, j.hint, keyed = true, conf)
+        case right => CaptureAsOfJoin.broadcastable(right, j.rightAsOf.dataType, j.hint, j.joinType, keyed = true,
+          conf)
       }
       val exec =
         if (broadcast) {

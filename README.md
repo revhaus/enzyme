@@ -134,11 +134,13 @@ optional tolerance). Up to Spark 4.3 the DataFrame API plans it as a correlated 
 left row with every right row of its key: minutes for tens of thousands of rows. With
 `spark.enzyme.asof.enabled=true` the join runs as one of two operators:
 
-- **broadcast**, when Spark would broadcast the right side of a join: a `BROADCAST` hint, or no
-  `SHUFFLE_MERGE` hint and a size of at most `spark.sql.autoBroadcastJoinThreshold` (Spark's estimate; under
-  adaptive execution, a finished stage against `spark.sql.adaptive.autoBroadcastJoinThreshold`): the right side
-  becomes per key a run of rows sorted by the as-of value, held in the value formats of the `broadcast`
-  feature; each left row looks its key up and binary-searches the run. The left side is neither shuffled nor
+- **broadcast**, when Spark would broadcast the right side of a join: a `BROADCAST` hint on it, or no
+  `SHUFFLE_MERGE`, `SHUFFLE_HASH` or `SHUFFLE_REPLICATE_NL` hint (the last counts for inner joins only: Spark
+  has no cartesian product for an outer join) and a size of at most `spark.sql.autoBroadcastJoinThreshold`
+  (Spark's estimate; under adaptive execution, a finished stage against
+  `spark.sql.adaptive.autoBroadcastJoinThreshold`): the right side becomes per key a run of rows sorted by the
+  as-of value, held in the value formats of the `broadcast` feature; each left row looks its key up and
+  binary-searches the run. The left side is neither shuffled nor
   sorted.
 - **shuffled sort-merge** otherwise: both sides hash partitioned by the keys and sorted by (keys, as-of value),
   then one pass per partition with a cursor that only moves forward and keeps three right rows, whatever the

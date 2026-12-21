@@ -19,7 +19,8 @@ versions follow [early semantic versioning](https://www.scala-lang.org/blog/2021
   and says why a dense build that could have had direct records kept the table.
 - The `asof` enzyme (off by default, `spark.enzyme.asof.enabled`): as-of joins built with `Dataset.joinAsOf`
   (PySpark `_joinAsOf`, pandas-on-Spark `merge_asof`, Spark Connect) run as a broadcast as-of join (right side
-  hinted `BROADCAST`, or within Spark's broadcast thresholds without a `SHUFFLE_MERGE` hint; sorted runs per
+  hinted `BROADCAST`, or within Spark's broadcast thresholds without a `SHUFFLE_MERGE`, `SHUFFLE_HASH` or
+  `SHUFFLE_REPLICATE_NL` hint, in Spark's order of the join strategy hints; sorted runs per
   key in the compact value formats, a binary search per left row, no shuffle or sort of the left side) or a
   shuffled sort-merge as-of join with a forward-only cursor, instead of Spark's correlated subquery. Answers
   are those of the running Spark version, including its tolerance boundary; ties among right rows with the

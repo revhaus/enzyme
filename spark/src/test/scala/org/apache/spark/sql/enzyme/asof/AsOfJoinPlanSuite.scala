@@ -6,13 +6,14 @@ package org.apache.spark.sql.enzyme.asof
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, PredicateHelper}
-import org.apache.spark.sql.catalyst.plans.{Backward, Forward, Nearest}
+import org.apache.spark.sql.catalyst.plans.{Backward, Forward, Inner, JoinType, LeftOuter, Nearest}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, BROADCAST => BroadcastHint, Filter,
-  HintInfo, JoinHint, JoinStrategyHint, LeafNode, LogicalPlan, NO_BROADCAST_HASH, SHUFFLE_MERGE, Statistics}
+  HintInfo, JoinHint, JoinStrategyHint, LeafNode, LogicalPlan, NO_BROADCAST_AND_REPLICATION, NO_BROADCAST_HASH,
+  SHUFFLE_HASH, SHUFFLE_MERGE, SHUFFLE_REPLICATE_NL, Statistics}
 import org.apache.spark.sql.execution.SortExec
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ReusedExchangeExec, ShuffleExchangeExec}
-import org.apache.spark.sql.execution.joins.{AsOfBroadcastMode, BroadcastHashJoinExec, SortMergeJoinExec,
-  VersionTestSupport}
+import org.apache.spark.sql.execution.joins.{AsOfBroadcastMode, BroadcastHashJoinExec, CartesianProductExec,
+  ShuffledHashJoinExec, SortMergeJoinExec, VersionTestSupport}
 import org.apache.spark.sql.functions.{expr, lit}
 import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
 
@@ -154,22 +155,25 @@ class AsOfJoinPlanSuite extends AsOfTestSupport with PredicateHelper {
     }
   }
 
-  test("broadcast or shuffled: SHUFFLE_MERGE hints and the outermost hint of a side, as Spark's join selection") {
+  test("broadcast or shuffled: shuffle hints and the outermost hint of a side, as Spark's join selection") {
     val (l, r) = tables()
     def kind(df: DataFrame): String = {
       df.collect()
       enzymeExecs(df).map(_.nodeName).mkString(",")
     }
-    def q(left: DataFrame = l, right: DataFrame = r): DataFrame =
-      joinAsOf(left, right, left("t"), right("rt"), left("k") === right("rk"), "inner")
+    def q(left: DataFrame = l, right: DataFrame = r, how: String = "inner"): DataFrame =
+      joinAsOf(left, right, left("t"), right("rt"), left("k") === right("rk"), how)
     // what Spark's own join does with the same hints on the same tables
-    def sparkJoin(left: DataFrame, right: DataFrame): String = {
-      val p = left.join(right, left("k") === right("rk")).queryExecution.executedPlan
+    def sparkJoin(left: DataFrame, right: DataFrame, how: String = "inner"): String = {
+      val p = left.join(right, left("k") === right("rk"), how).queryExecution.executedPlan
       if (allNodes(p).exists(_.isInstanceOf[BroadcastHashJoinExec])) "broadcast"
       else if (allNodes(p).exists(_.isInstanceOf[SortMergeJoinExec])) "merge"
+      else if (allNodes(p).exists(_.isInstanceOf[ShuffledHashJoinExec])) "hash"
+      else if (allNodes(p).exists(_.isInstanceOf[CartesianProductExec])) "cartesian"
       else p.treeString
     }
     val v = runVanilla(q())
+    val vOuter = runVanilla(q(how = "left"))
     withSQLConf(ASOF -> "true", AQE -> "false") {
       assert(kind(q()) == "EnzymeBroadcastAsOfJoin")
       // a sort-merge hint on either side (also below a projection): shuffled, with the same answer
@@ -179,18 +183,48 @@ class AsOfJoinPlanSuite extends AsOfTestSupport with PredicateHelper {
       assert(kind(q(left = l.hint("mergejoin"))) == "EnzymeAsOfJoin")
       assert(sortedRows(q(right = r.hint("merge"))) == v)
       assert(sortedRows(q(left = l.hint("merge"))) == v)
+      // a shuffled hash or shuffle-and-replicate hint on either side: Spark takes that strategy before the
+      // sizes, the as-of join stays shuffled
+      for ((h, spark) <- Seq("shuffle_hash" -> "hash", "shuffle_replicate_nl" -> "cartesian");
+           (left, right) <- Seq((l.hint(h), r), (l, r.hint(h)))) {
+        assert(sparkJoin(left, right) == spark, h)
+        assert(kind(q(left, right)) == "EnzymeAsOfJoin", h)
+        assert(sortedRows(q(left, right)) == v, h)
+      }
+      // left outer: a shuffled hash join builds either side, so SHUFFLE_HASH applies; Spark has no cartesian
+      // product for an outer join, so SHUFFLE_REPLICATE_NL does not apply and the size decides
+      for ((left, right) <- Seq((l.hint("shuffle_hash"), r), (l, r.hint("shuffle_hash")))) {
+        assert(sparkJoin(left, right, "left") == "hash")
+        assert(kind(q(left, right, "left")) == "EnzymeAsOfJoin")
+        assert(sortedRows(q(left, right, "left")) == vOuter)
+      }
+      for ((left, right) <- Seq((l.hint("shuffle_replicate_nl"), r), (l, r.hint("shuffle_replicate_nl")))) {
+        assert(sparkJoin(left, right, "left") == "broadcast")
+        assert(kind(q(left, right, "left")) == "EnzymeBroadcastAsOfJoin")
+        assert(sortedRows(q(left, right, "left")) == vOuter)
+      }
       // a broadcast hint on the right side wins over a sort-merge hint on the left one
       assert(sparkJoin(l.hint("merge"), r.hint("broadcast")) == "broadcast")
       assert(kind(q(left = l.hint("merge"), right = r.hint("broadcast"))) == "EnzymeBroadcastAsOfJoin")
+      for (h <- Seq("shuffle_hash", "shuffle_replicate_nl")) {
+        assert(sparkJoin(l.hint(h), r.hint("broadcast")) == "broadcast", h)
+        assert(kind(q(left = l.hint(h), right = r.hint("broadcast"))) == "EnzymeBroadcastAsOfJoin", h)
+      }
       // two strategy hints on one side: the outermost one counts
       assert(sparkJoin(l, r.hint("merge").hint("broadcast")) == "broadcast")
       assert(sparkJoin(l, r.hint("broadcast").hint("merge")) == "merge")
       assert(kind(q(right = r.hint("merge").hint("broadcast"))) == "EnzymeBroadcastAsOfJoin")
       assert(kind(q(right = r.hint("broadcast").hint("merge"))) == "EnzymeAsOfJoin")
       // a join without a key is no equi-join: Spark has no sort-merge join for it, so the hint does not apply
-      def keyless(right: DataFrame): DataFrame = joinAsOf(l, right, l("t"), right("rt"), null, "left", lit(7L), true,
-        "nearest")
+      def keyless(right: DataFrame, how: String = "left"): DataFrame = joinAsOf(l, right, l("t"), right("rt"), null,
+        how, lit(7L), true, "nearest")
       assert(kind(keyless(r.hint("merge"))) == "EnzymeBroadcastAsOfJoin")
+      assert(kind(keyless(r.hint("shuffle_hash"), "inner")) == "EnzymeBroadcastAsOfJoin")
+      assert(kind(keyless(r.hint("shuffle_replicate_nl"))) == "EnzymeBroadcastAsOfJoin")
+      // but an inner one with SHUFFLE_REPLICATE_NL is Spark's cartesian product: no broadcast, so Spark keeps it
+      val replicated = keyless(r.hint("shuffle_replicate_nl"), "inner")
+      assert(kind(replicated) == "")
+      assert(sortedRows(replicated) == runVanilla(keyless(r, "inner")))
     }
   }
 
@@ -199,9 +233,9 @@ class AsOfJoinPlanSuite extends AsOfTestSupport with PredicateHelper {
     val smallRuntime = SizedLeaf(1000, runtime = true)
     def h(s: Option[JoinStrategyHint]): Option[HintInfo] = s.map(x => HintInfo(strategy = Some(x)))
     def b(plan: LogicalPlan, left: Option[JoinStrategyHint] = None, right: Option[JoinStrategyHint] = None,
-        keyed: Boolean = true): Boolean =
-      CaptureAsOfJoin.broadcastable(plan, org.apache.spark.sql.types.LongType, JoinHint(h(left), h(right)), keyed,
-        spark.sessionState.conf)
+        keyed: Boolean = true, joinType: JoinType = Inner): Boolean =
+      CaptureAsOfJoin.broadcastable(plan, org.apache.spark.sql.types.LongType, JoinHint(h(left), h(right)), joinType,
+        keyed, spark.sessionState.conf)
     val auto = "spark.sql.autoBroadcastJoinThreshold"
     val adaptive = "spark.sql.adaptive.autoBroadcastJoinThreshold"
     withSQLConf(auto -> "10000") {
@@ -215,9 +249,32 @@ class AsOfJoinPlanSuite extends AsOfTestSupport with PredicateHelper {
       // BROADCAST on the right side: whatever the size and the other side's hint
       assert(b(SizedLeaf(20000, runtime = false), right = Some(BroadcastHint)))
       assert(b(small, left = Some(SHUFFLE_MERGE), right = Some(BroadcastHint)))
+      // SHUFFLE_HASH on either side, inner and left outer (either side can build); SHUFFLE_REPLICATE_NL on either
+      // side of an inner join only (no cartesian product for an outer join: the size decides)
+      for (jt <- Seq(Inner, LeftOuter)) {
+        assert(!b(small, left = Some(SHUFFLE_HASH), joinType = jt))
+        assert(!b(small, right = Some(SHUFFLE_HASH), joinType = jt))
+        assert(!b(small, right = Some(SHUFFLE_MERGE), joinType = jt))
+        assert(b(small, left = Some(SHUFFLE_HASH), right = Some(BroadcastHint), joinType = jt))
+        assert(b(small, left = Some(SHUFFLE_REPLICATE_NL), right = Some(BroadcastHint), joinType = jt))
+      }
+      assert(!b(small, left = Some(SHUFFLE_REPLICATE_NL)) && !b(small, right = Some(SHUFFLE_REPLICATE_NL)))
+      assert(b(small, left = Some(SHUFFLE_REPLICATE_NL), joinType = LeftOuter))
+      assert(b(small, right = Some(SHUFFLE_REPLICATE_NL), joinType = LeftOuter))
+      assert(!b(SizedLeaf(20000, runtime = false), right = Some(SHUFFLE_REPLICATE_NL), joinType = LeftOuter))
       // no key: no equi-join, only the broadcast hint and the size count
       assert(b(small, right = Some(SHUFFLE_MERGE), keyed = false))
       assert(b(small, right = Some(NO_BROADCAST_HASH), keyed = false))
+      assert(b(small, right = Some(SHUFFLE_HASH), keyed = false))
+      // ...except SHUFFLE_REPLICATE_NL on an inner join: Spark's cartesian product
+      assert(!b(small, right = Some(SHUFFLE_REPLICATE_NL), keyed = false))
+      assert(!b(small, left = Some(SHUFFLE_REPLICATE_NL), keyed = false))
+      assert(b(small, right = Some(SHUFFLE_REPLICATE_NL), keyed = false, joinType = LeftOuter))
+      // Spark's internal no-broadcast hints: NO_BROADCAST_HASH is about hash joins only, NO_BROADCAST_AND_REPLICATION
+      // also stops the broadcast nested loop join of a join without a key
+      assert(!b(small, right = Some(NO_BROADCAST_AND_REPLICATION)))
+      assert(!b(small, right = Some(NO_BROADCAST_AND_REPLICATION), keyed = false))
+      assert(b(small, left = Some(SHUFFLE_REPLICATE_NL), right = Some(BroadcastHint), keyed = false))
       // the switch
       withSQLConf(BROADCAST -> "false") { assert(!b(small, right = Some(BroadcastHint))) }
       // runtime statistics without the adaptive threshold: the non-adaptive one
@@ -232,6 +289,9 @@ class AsOfJoinPlanSuite extends AsOfTestSupport with PredicateHelper {
       assert(!b(small))
       assert(!b(SizedLeaf(20000, runtime = true)))
       assert(!b(smallRuntime, right = Some(SHUFFLE_MERGE)))
+      assert(!b(smallRuntime, left = Some(SHUFFLE_HASH)))
+      assert(!b(smallRuntime, right = Some(SHUFFLE_REPLICATE_NL)))
+      assert(b(smallRuntime, right = Some(SHUFFLE_REPLICATE_NL), joinType = LeftOuter))
     }
   }
 
@@ -254,11 +314,13 @@ class AsOfJoinPlanSuite extends AsOfTestSupport with PredicateHelper {
     // without the adaptive threshold the runtime size is compared with spark.sql.autoBroadcastJoinThreshold
     assert(run(auto -> "1MB") == "EnzymeBroadcastAsOfJoin")
     assert(run(auto -> "1MB", adaptive -> "-1") == "EnzymeAsOfJoin")
-    // a sort-merge hint keeps it shuffled at the re-plan too
-    def hinted: DataFrame = joinAsOf(l, r.hint("merge"), l("t"), r("rt"), l("k") === r("rk"), "inner")
-    withSQLConf(ASOF -> "true", AQE -> "true", auto -> "-1", adaptive -> "10MB") {
-      assert(sortedRows(hinted) == v)
-      assert(enzymeExecs(hinted).map(_.nodeName) == Seq("EnzymeAsOfJoin"))
+    // a shuffle hint keeps it shuffled at the re-plan too
+    for (h <- Seq("merge", "shuffle_hash", "shuffle_replicate_nl")) {
+      def hinted: DataFrame = joinAsOf(l, r.hint(h), l("t"), r("rt"), l("k") === r("rk"), "inner")
+      withSQLConf(ASOF -> "true", AQE -> "true", auto -> "-1", adaptive -> "10MB") {
+        assert(sortedRows(hinted) == v, h)
+        assert(enzymeExecs(hinted).map(_.nodeName) == Seq("EnzymeAsOfJoin"), h)
+      }
     }
   }
 
