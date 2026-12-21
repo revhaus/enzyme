@@ -34,7 +34,14 @@ Measured on a laptop (Apple M2, local mode, AC power, interleaved rounds) and on
   15.6 -> 4.3 ns (22.8 -> 4.9 ns at 40% of the range); 1M keys 5.6 -> 4.9 ns (a bigint), 11.3 -> 7.9 ns (four
   columns), key-only on par (4.3 ns). TPC-DS SF 10 at a 200 MiB threshold: 196 of 467 broadcast relations take
   it; v2-record relations shrink to a median 0.68 of their 0.1 size, key-only ones to 0.22, relations that keep
-  fixed-size rows to 0.91; results identical.
+  fixed-size rows to 0.91; results identical. The build peaks lower too when the keys arrive roughly in order: 5M
+  rows of a key and three numeric columns, 302 -> 262 MiB above the heap without a build (0.87); with the keys
+  scattered, and for builds that keep the dense table or another index, the peak is as in 0.1.
+- **As-of joins** (0.2, `asof`): times in README "How `asof` works" (Spark 4.3.0, laptop). The broadcast as-of
+  relation takes about 16 bytes per right row with an int key, a long as-of value and two 8-byte columns (5M
+  rows: 76 MiB, built in 0.5-0.65 s with 4 threads). Its build peaks at 541 MiB above the heap without a
+  build, about what Spark's own broadcast hash join of the same rows needs (527 MiB, for a 256 MiB relation):
+  most of the peak is the rows Spark collects on the driver for any broadcast.
 
 Probe, build and size numbers: one JMH run on an Apple M2 Pro (10 cores, 16 GB, AC power), Temurin JDK 17.0.21,
 Spark 4.1.4, 2 forks; probes 3 x 2 s warm-up and 5 x 2 s measurement, builds 8 warm-up and 10 measured single

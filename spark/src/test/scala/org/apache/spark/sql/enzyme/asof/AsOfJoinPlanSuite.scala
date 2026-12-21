@@ -48,13 +48,22 @@ class AsOfJoinPlanSuite extends AsOfTestSupport with PredicateHelper {
     }
   }
 
-  test("default: the feature is off and Spark's rewrite runs") {
-    assert(spark.conf.get(ASOF) == "false")
+  test("default: the feature is on and the join is captured") {
+    assert(spark.conf.get(ASOF) == "true")
     val (l, r) = tables()
     val df = joinAsOf(l, r, l("t"), r("rt"), l("k") === r("rk"), "inner")
-    assert(sparkNode(df.queryExecution.analyzed).isDefined)
-    assert(df.queryExecution.optimizedPlan.collectFirst { case a: Aggregate => a }.isDefined)
-    assert(enzymeExecs(df).isEmpty)
+    assert(sparkNode(df.queryExecution.analyzed).isEmpty)
+    assert(enzymeExecs(df).nonEmpty)
+  }
+
+  test("off: Spark's rewrite runs") {
+    withSQLConf(ASOF -> "false") {
+      val (l, r) = tables()
+      val df = joinAsOf(l, r, l("t"), r("rt"), l("k") === r("rk"), "inner")
+      assert(sparkNode(df.queryExecution.analyzed).isDefined)
+      assert(df.queryExecution.optimizedPlan.collectFirst { case a: Aggregate => a }.isDefined)
+      assert(enzymeExecs(df).isEmpty)
+    }
   }
 
   for (aqe <- Seq(false, true)) {

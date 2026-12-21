@@ -13,7 +13,7 @@ import org.apache.spark.sql.execution.joins.AsOfHashedRelation
  * The `asof` feature: Spark's `AsOfJoin` logical node (`Dataset.joinAsOf`) is captured before the optimizer
  * rewrites it into a correlated subquery ([[CaptureAsOfJoin]]) and planned as a broadcast as-of join
  * ([[EnzymeBroadcastAsOfJoinExec]]) or a shuffled sort-merge join with a cursor ([[EnzymeAsOfJoinExec]]).
- * Settings `spark.enzyme.asof.*` ([[AsOfConf]]); off by default.
+ * Settings `spark.enzyme.asof.*` ([[AsOfConf]]); on by default.
  */
 private[sql] object AsOfFeature extends EnzymeFeature {
   override val name: String = AsOfConf.Feature

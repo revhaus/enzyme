@@ -55,7 +55,7 @@ Build the jar for your Spark and Scala version (sbt 1.11, JDK 17; `<version>` co
 
 All keys are Spark SQL confs (settable per session with `SET`; the public ones are listed by `SET -v`). Keys of a feature are
 `spark.enzyme.<feature>.*`. There is no global `spark.enzyme.enabled`: each feature has its own switch, `spark.enzyme.broadcast.enabled`
-(on by default) and `spark.enzyme.asof.enabled` (off by default).
+(on by default) and `spark.enzyme.asof.enabled` (on by default).
 
 ### `broadcast`
 
@@ -86,10 +86,10 @@ All keys are Spark SQL confs (settable per session with `SET`; the public ones a
 ### `asof`
 
 As-of joins built with `Dataset.joinAsOf` (PySpark `DataFrame._joinAsOf`, pandas-on-Spark `merge_asof`, Spark
-Connect). Off by default; README "How `asof` works" lists what is captured.
+Connect). On by default; README "How `asof` works" lists what is captured.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `spark.enzyme.asof.enabled` | `false` | When true, supported as-of joins run as Enzyme's broadcast as-of join or shuffled sort-merge as-of join instead of Spark's correlated subquery. Read when the query is analyzed: a DataFrame keeps the plan it was analyzed with. |
-| `spark.enzyme.asof.broadcast.enabled` | `true` | Broadcast the right side when Spark's join selection would: a `BROADCAST` hint on it, or, without a `SHUFFLE_MERGE` or `SHUFFLE_HASH` hint (either side), a `SHUFFLE_REPLICATE_NL` hint (either side of an inner join; Spark ignores it on an outer join) or a `NO_BROADCAST_HASH` hint (right side), a size of at most `spark.sql.autoBroadcastJoinThreshold` (Spark's estimate; under adaptive execution a finished stage's runtime size against `spark.sql.adaptive.autoBroadcastJoinThreshold`, falling back to `spark.sql.autoBroadcastJoinThreshold`); and the as-of type is integral, date, timestamp, timestamp_ntz or decimal with up to 18 digits. `false`: every captured join is shuffled (and joins without an equality key keep Spark's plan). |
+| `spark.enzyme.asof.enabled` | `true` | When true, supported as-of joins run as Enzyme's broadcast as-of join or shuffled sort-merge as-of join instead of Spark's correlated subquery. Read when the query is analyzed: a DataFrame keeps the plan it was analyzed with. On Spark 4.3 the join is captured also when Spark's internal `spark.sql.join.sortMergeAsOfJoin.enabled` is true; set this key to `false` to run Spark's own sort-merge as-of operator. |
+| `spark.enzyme.asof.broadcast.enabled` | `true` | Broadcast the right side when Spark's join selection would: a `BROADCAST` hint on it, or, without a `SHUFFLE_MERGE` or `SHUFFLE_HASH` hint (either side), a `SHUFFLE_REPLICATE_NL` hint (either side of an inner join; Spark ignores it on an outer join), a size of at most `spark.sql.autoBroadcastJoinThreshold` (Spark's estimate; under adaptive execution a finished stage's runtime size against `spark.sql.adaptive.autoBroadcastJoinThreshold`, falling back to `spark.sql.autoBroadcastJoinThreshold`); and the as-of type is integral, date, timestamp, timestamp_ntz or decimal with up to 18 digits. `false`: every captured join is shuffled (and joins without an equality key keep Spark's plan). |
 | `spark.enzyme.asof.ties` | `any` | Several right rows with the same key and as-of value: `any` returns one of them, as Spark does (no extra sort; which one may change between runs). `last` / `first`: the last / first of them in the ascending order of the other right columns the query reads (sortable types only), so the answer does not depend on scan or shuffle order. The winner depends on which right columns the query reads: a query that reads other columns of the right side may get another row of the tie. |

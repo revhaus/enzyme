@@ -6,6 +6,8 @@ versions follow [early semantic versioning](https://www.scala-lang.org/blog/2021
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
 ### Added
 - Dense direct records for broadcast relations with dense long keys (`spark.enzyme.broadcast.dense.direct.enabled`,
   on by default). A build side whose keys are unique and cover most of a consecutive range drops the dense
@@ -17,18 +19,18 @@ versions follow [early semantic versioning](https://www.scala-lang.org/blog/2021
   only the bitmap instead of the table, 32 times smaller, or nothing when the keys fill the range. A hit reads
   the record without the table load. EXPLAIN names the index `dense direct` or `dense direct + presence bitmap`,
   and says why a dense build that could have had direct records kept the table.
-- The `asof` enzyme (off by default, `spark.enzyme.asof.enabled`): as-of joins built with `Dataset.joinAsOf`
+- The `asof` enzyme (on by default, `spark.enzyme.asof.enabled`): as-of joins built with `Dataset.joinAsOf`
   (PySpark `_joinAsOf`, pandas-on-Spark `merge_asof`, Spark Connect) run as a broadcast as-of join (right side
   hinted `BROADCAST`, or within Spark's broadcast thresholds without a `SHUFFLE_MERGE`, `SHUFFLE_HASH` or
-  `SHUFFLE_REPLICATE_NL` hint, in Spark's order of the join strategy hints; sorted runs per
-  key in the compact value formats, a binary search per left row, no shuffle or sort of the left side) or a
+  `SHUFFLE_REPLICATE_NL` hint, in Spark's order of the join strategy hints; sorted runs per key in the compact
+  value formats, a binary search per left row, no shuffle or sort of the left side) or a
   shuffled sort-merge as-of join with a forward-only cursor, instead of Spark's correlated subquery. Answers
   are those of the running Spark version, including its tolerance boundary; ties among right rows with the
   same key and as-of value are open as in Spark (`spark.enzyme.asof.ties=any`; `last` / `first` choose
   deterministically), and `nearest` at equal distance takes the row before. Inner and left outer joins with
   equality keys and predicates over one side; float / double keys or as-of values, two-sided conditions,
-  Spark 4.3 SQL `ASOF JOIN` and, on Spark 3.5, self joins whose right side re-aliases the columns of a window or
-  aggregate it shares with the left side keep Spark's plan. EXPLAIN shows an `asof` block per join. All Spark rows (3.5 to 4.3).
+  Spark 4.3 SQL `ASOF JOIN` and, on Spark 3.5, joins whose sides share a computed column (a self join with
+  renamed columns) keep Spark's plan. EXPLAIN shows an `asof` block per join. All Spark rows (3.5 to 4.3).
 
 ### Changed
 - The serialized relation format is version 6 (dense direct relations). Driver and executors must run the same
@@ -78,6 +80,7 @@ First release: the `broadcast` enzyme.
 - Artifacts for Spark 4.3, 4.2, 4.1, 4.0 (Scala 2.13) and 3.5 (Scala 2.13 and 2.12), one jar each with no
   dependency besides Spark.
 
-[Unreleased]: https://github.com/revhaus/enzyme/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/revhaus/enzyme/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/revhaus/enzyme/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/revhaus/enzyme/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/revhaus/enzyme/releases/tag/v0.1.0

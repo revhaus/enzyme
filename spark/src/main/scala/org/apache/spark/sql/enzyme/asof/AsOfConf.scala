@@ -25,7 +25,7 @@ object AsOfConf {
       "over one side; any other shape keeps Spark's plan.")
     .version("0.2.0")
     .booleanConf
-    .createWithDefault(false)
+    .createWithDefault(true)
 
   val BROADCAST_ENABLED = buildConf("broadcast.enabled")
     .doc("When true, an as-of join whose right side Spark would broadcast (a BROADCAST hint on it, or no " +
