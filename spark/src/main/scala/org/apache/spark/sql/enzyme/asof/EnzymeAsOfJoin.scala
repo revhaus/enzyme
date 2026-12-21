@@ -6,7 +6,7 @@ package org.apache.spark.sql.enzyme.asof
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, EqualTo, Expression, GreaterThan,
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, EqualTo, ExprId, Expression, GreaterThan,
   GreaterThanOrEqual, If, LessThan, LessThanOrEqual, Literal, Not, PredicateHelper, RowOrdering,
   SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.{AsOfJoinDirection, Backward, Forward, Inner, InnerLike, JoinType,
@@ -138,6 +138,23 @@ object CaptureAsOfJoin extends PredicateHelper with JoinSelectionHelper {
 
   private def plain(e: Expression): Boolean = e.deterministic && !SubqueryExpression.hasSubquery(e)
 
+  /**
+   * Whether an attribute is produced in both subtrees (the output of any node). Spark 3.5's
+   * `DeduplicateRelations` renews the relations of a self join and the attributes the join's output would
+   * repeat, but not an attribute that a re-aliasing projection hides from the output: in
+   * `l.toDF(l.columns: _*)` or `l.select(col(c).as(c))` over a window or an aggregate of `l`, the right side is
+   * `Project [rn#1 AS rn#2]` over a copy of the left side's `Window [... AS rn#1]`. The optimizer's
+   * `RemoveRedundantAliases` protects only Spark's `Join` from merging the attributes of its two sides; it
+   * removes such an alias below the Enzyme node, whose two sides would then output the same attribute (a
+   * right column bound to the left one, an as-of condition `x#1 > x#1`). Spark 4.0+ renews these aliases in
+   * the analyzer; this check keeps any such plan with Spark on every version.
+   */
+  private def sharedAttributes(left: LogicalPlan, right: LogicalPlan): Boolean = {
+    def produced(p: LogicalPlan): Set[ExprId] = p.collect { case n => n.output.map(_.exprId) }.flatten.toSet
+    val l = produced(left)
+    produced(right).exists(l.contains)
+  }
+
   /** The Enzyme node, or why this `AsOfJoin` stays with Spark. */
   def capture(j: AsOfJoin, conf: SQLConf): Either[String, EnzymeAsOfJoin] = {
     val leftSet = j.left.outputSet
@@ -150,6 +167,7 @@ object CaptureAsOfJoin extends PredicateHelper with JoinSelectionHelper {
     if (j.isStreaming) return Left("streaming plan")
     if (j.joinType != Inner && j.joinType != LeftOuter) return Left(s"join type ${j.joinType}")
     if (!plain(j.asOfCondition) || !plain(j.orderExpression)) return Left("non-deterministic as-of expression")
+    if (sharedAttributes(j.left, j.right)) return Left("both sides produce a common attribute (self join)")
 
     // direction, exactness and the two operands, from the shapes `AsOfJoin.apply` builds (the analyzer may
     // have added casts around the operands and replaced Subtract by a datetime difference, so the operands are
