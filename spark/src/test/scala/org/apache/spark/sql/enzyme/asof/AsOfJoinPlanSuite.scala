@@ -5,14 +5,22 @@
 package org.apache.spark.sql.enzyme.asof
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
-import org.apache.spark.sql.catalyst.expressions.PredicateHelper
+import org.apache.spark.sql.catalyst.expressions.{Attribute, PredicateHelper}
 import org.apache.spark.sql.catalyst.plans.{Backward, Forward, Nearest}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, Filter, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, BROADCAST => BroadcastHint, Filter,
+  HintInfo, JoinHint, JoinStrategyHint, LeafNode, LogicalPlan, NO_BROADCAST_HASH, SHUFFLE_MERGE, Statistics}
 import org.apache.spark.sql.execution.SortExec
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ReusedExchangeExec, ShuffleExchangeExec}
-import org.apache.spark.sql.execution.joins.{AsOfBroadcastMode, VersionTestSupport}
+import org.apache.spark.sql.execution.joins.{AsOfBroadcastMode, BroadcastHashJoinExec, SortMergeJoinExec,
+  VersionTestSupport}
 import org.apache.spark.sql.functions.{expr, lit}
 import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
+
+/** A leaf with given statistics: an estimate, or (`runtime`) the statistics of a finished adaptive stage. */
+private case class SizedLeaf(size: BigInt, runtime: Boolean) extends LeafNode {
+  override def output: Seq[Attribute] = Nil
+  override def computeStats(): Statistics = Statistics(sizeInBytes = size, isRuntime = runtime)
+}
 
 /**
  * The capture rule, its fallbacks, the plan shape, the optimizer rule and the statistics of the Enzyme as-of
@@ -143,6 +151,114 @@ class AsOfJoinPlanSuite extends AsOfTestSupport with PredicateHelper {
       def wide: DataFrame = joinAsOf(l2, r2, l2("t"), r2("rt"), l2("k") === r2("rk"), "inner")
       assert(kind(wide) == "EnzymeAsOfJoin")
       assert(sortedRows(wide) == runVanilla(wide))
+    }
+  }
+
+  test("broadcast or shuffled: SHUFFLE_MERGE hints and the outermost hint of a side, as Spark's join selection") {
+    val (l, r) = tables()
+    def kind(df: DataFrame): String = {
+      df.collect()
+      enzymeExecs(df).map(_.nodeName).mkString(",")
+    }
+    def q(left: DataFrame = l, right: DataFrame = r): DataFrame =
+      joinAsOf(left, right, left("t"), right("rt"), left("k") === right("rk"), "inner")
+    // what Spark's own join does with the same hints on the same tables
+    def sparkJoin(left: DataFrame, right: DataFrame): String = {
+      val p = left.join(right, left("k") === right("rk")).queryExecution.executedPlan
+      if (allNodes(p).exists(_.isInstanceOf[BroadcastHashJoinExec])) "broadcast"
+      else if (allNodes(p).exists(_.isInstanceOf[SortMergeJoinExec])) "merge"
+      else p.treeString
+    }
+    val v = runVanilla(q())
+    withSQLConf(ASOF -> "true", AQE -> "false") {
+      assert(kind(q()) == "EnzymeBroadcastAsOfJoin")
+      // a sort-merge hint on either side (also below a projection): shuffled, with the same answer
+      assert(sparkJoin(l, r.hint("merge")) == "merge" && sparkJoin(l.hint("merge"), r) == "merge")
+      assert(kind(q(right = r.hint("merge"))) == "EnzymeAsOfJoin")
+      assert(kind(q(right = r.hint("shuffle_merge").select("rk", "rt", "v"))) == "EnzymeAsOfJoin")
+      assert(kind(q(left = l.hint("mergejoin"))) == "EnzymeAsOfJoin")
+      assert(sortedRows(q(right = r.hint("merge"))) == v)
+      assert(sortedRows(q(left = l.hint("merge"))) == v)
+      // a broadcast hint on the right side wins over a sort-merge hint on the left one
+      assert(sparkJoin(l.hint("merge"), r.hint("broadcast")) == "broadcast")
+      assert(kind(q(left = l.hint("merge"), right = r.hint("broadcast"))) == "EnzymeBroadcastAsOfJoin")
+      // two strategy hints on one side: the outermost one counts
+      assert(sparkJoin(l, r.hint("merge").hint("broadcast")) == "broadcast")
+      assert(sparkJoin(l, r.hint("broadcast").hint("merge")) == "merge")
+      assert(kind(q(right = r.hint("merge").hint("broadcast"))) == "EnzymeBroadcastAsOfJoin")
+      assert(kind(q(right = r.hint("broadcast").hint("merge"))) == "EnzymeAsOfJoin")
+      // a join without a key is no equi-join: Spark has no sort-merge join for it, so the hint does not apply
+      def keyless(right: DataFrame): DataFrame = joinAsOf(l, right, l("t"), right("rt"), null, "left", lit(7L), true,
+        "nearest")
+      assert(kind(keyless(r.hint("merge"))) == "EnzymeBroadcastAsOfJoin")
+    }
+  }
+
+  test("broadcastable: hints and thresholds, estimated and runtime statistics, as Spark's join selection") {
+    val small = SizedLeaf(1000, runtime = false)
+    val smallRuntime = SizedLeaf(1000, runtime = true)
+    def h(s: Option[JoinStrategyHint]): Option[HintInfo] = s.map(x => HintInfo(strategy = Some(x)))
+    def b(plan: LogicalPlan, left: Option[JoinStrategyHint] = None, right: Option[JoinStrategyHint] = None,
+        keyed: Boolean = true): Boolean =
+      CaptureAsOfJoin.broadcastable(plan, org.apache.spark.sql.types.LongType, JoinHint(h(left), h(right)), keyed,
+        spark.sessionState.conf)
+    val auto = "spark.sql.autoBroadcastJoinThreshold"
+    val adaptive = "spark.sql.adaptive.autoBroadcastJoinThreshold"
+    withSQLConf(auto -> "10000") {
+      assert(b(small))
+      assert(!b(SizedLeaf(20000, runtime = false)))
+      // hints: SHUFFLE_MERGE on either side and NO_BROADCAST_HASH on the right side keep it shuffled
+      assert(!b(small, right = Some(SHUFFLE_MERGE)) && !b(small, left = Some(SHUFFLE_MERGE)))
+      assert(!b(small, right = Some(NO_BROADCAST_HASH)))
+      // NO_BROADCAST_HASH on the left side is about the left side, which is never broadcast
+      assert(b(small, left = Some(NO_BROADCAST_HASH)))
+      // BROADCAST on the right side: whatever the size and the other side's hint
+      assert(b(SizedLeaf(20000, runtime = false), right = Some(BroadcastHint)))
+      assert(b(small, left = Some(SHUFFLE_MERGE), right = Some(BroadcastHint)))
+      // no key: no equi-join, only the broadcast hint and the size count
+      assert(b(small, right = Some(SHUFFLE_MERGE), keyed = false))
+      assert(b(small, right = Some(NO_BROADCAST_HASH), keyed = false))
+      // the switch
+      withSQLConf(BROADCAST -> "false") { assert(!b(small, right = Some(BroadcastHint))) }
+      // runtime statistics without the adaptive threshold: the non-adaptive one
+      assert(b(smallRuntime))
+      withSQLConf(adaptive -> "-1") {
+        assert(!b(smallRuntime))
+        assert(b(small)) // an estimate still uses spark.sql.autoBroadcastJoinThreshold
+      }
+    }
+    withSQLConf(auto -> "-1", adaptive -> "10000") {
+      assert(b(smallRuntime))
+      assert(!b(small))
+      assert(!b(SizedLeaf(20000, runtime = true)))
+      assert(!b(smallRuntime, right = Some(SHUFFLE_MERGE)))
+    }
+  }
+
+  test("adaptive execution: a shuffled right side is broadcast at the re-plan by the adaptive threshold") {
+    val (l, _) = tables()
+    // estimated at megabytes (a filter does not lower the estimate without CBO), 100 rows at runtime
+    val r = spark.range(1000000).selectExpr("id as rid", "id % 5 as rk", "id * 3 - 1 as rt", "cast(id as double) as v")
+      .where("rid < 100")
+    def q: DataFrame = joinAsOf(l, r, l("t"), r("rt"), l("k") === r("rk"), "inner")
+    val v = runVanilla(q)
+    def run(conf: (String, String)*): String = withSQLConf((Seq(ASOF -> "true", AQE -> "true") ++ conf): _*) {
+      val d = q
+      assert(sortedRows(d) == v)
+      enzymeExecs(d).map(_.nodeName).mkString(",")
+    }
+    val auto = "spark.sql.autoBroadcastJoinThreshold"
+    val adaptive = "spark.sql.adaptive.autoBroadcastJoinThreshold"
+    assert(run(auto -> "-1") == "EnzymeAsOfJoin")
+    assert(run(auto -> "-1", adaptive -> "10MB") == "EnzymeBroadcastAsOfJoin")
+    // without the adaptive threshold the runtime size is compared with spark.sql.autoBroadcastJoinThreshold
+    assert(run(auto -> "1MB") == "EnzymeBroadcastAsOfJoin")
+    assert(run(auto -> "1MB", adaptive -> "-1") == "EnzymeAsOfJoin")
+    // a sort-merge hint keeps it shuffled at the re-plan too
+    def hinted: DataFrame = joinAsOf(l, r.hint("merge"), l("t"), r("rt"), l("k") === r("rk"), "inner")
+    withSQLConf(ASOF -> "true", AQE -> "true", auto -> "-1", adaptive -> "10MB") {
+      assert(sortedRows(hinted) == v)
+      assert(enzymeExecs(hinted).map(_.nodeName) == Seq("EnzymeAsOfJoin"))
     }
   }
 

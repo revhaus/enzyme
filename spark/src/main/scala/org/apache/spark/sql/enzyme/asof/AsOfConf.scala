@@ -28,10 +28,11 @@ object AsOfConf {
     .createWithDefault(false)
 
   val BROADCAST_ENABLED = buildConf("broadcast.enabled")
-    .doc("When true, an as-of join whose right side is below spark.sql.autoBroadcastJoinThreshold (or has a " +
-      "broadcast hint) broadcasts it as sorted runs per key and probes them with a binary search: no " +
-      "shuffle and no sort of the left side. When false every captured as-of join is a shuffled sort-merge " +
-      "join.")
+    .doc("When true, an as-of join whose right side Spark would broadcast (a BROADCAST hint, or no " +
+      "SHUFFLE_MERGE / NO_BROADCAST_HASH hint and a size within spark.sql.autoBroadcastJoinThreshold, under " +
+      "adaptive execution spark.sql.adaptive.autoBroadcastJoinThreshold) broadcasts it as sorted runs per key and " +
+      "probes them with a binary search: no shuffle and no sort of the left side. When false every captured " +
+      "as-of join is a shuffled sort-merge join.")
     .version("0.2.0")
     .booleanConf
     .createWithDefault(true)

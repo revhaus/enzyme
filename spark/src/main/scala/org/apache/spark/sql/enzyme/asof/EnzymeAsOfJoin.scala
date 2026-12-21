@@ -11,7 +11,8 @@ import org.apache.spark.sql.catalyst.expressions.{And, Attribute, EqualTo, Expre
   SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.{AsOfJoinDirection, Backward, Forward, Inner, JoinType, LeftOuter,
   Nearest}
-import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, BinaryNode, BROADCAST, Filter, LogicalPlan,
+import org.apache.spark.sql.catalyst.optimizer.JoinSelectionHelper
+import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, BinaryNode, Filter, HintInfo, JoinHint, LogicalPlan,
   ResolvedHint, Statistics, UnaryNode}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -39,7 +40,8 @@ import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DataType, 
  * @param hasTolerance for display only (the bounds are in `asOfCondition`)
  * @param leftCondition left outer only: the join condition's conjuncts over left columns; a left row for
  *                      which it is not true has no match (and is kept with NULLs)
- * @param rightBroadcastHint the right side carried a broadcast hint when the join was captured
+ * @param hint the join strategy hints of the two sides when the join was captured (Spark drops the hint nodes
+ *             in the optimizer; the strategy reads them from here)
  */
 case class EnzymeAsOfJoin(
     left: LogicalPlan,
@@ -55,7 +57,7 @@ case class EnzymeAsOfJoin(
     orderExpression: Expression,
     joinType: JoinType,
     leftCondition: Option[Expression] = None,
-    rightBroadcastHint: Boolean = false) extends BinaryNode {
+    hint: JoinHint = JoinHint.NONE) extends BinaryNode {
 
   require(joinType == Inner || joinType == LeftOuter, s"Unsupported as-of join type $joinType")
 
@@ -116,7 +118,7 @@ case class CaptureAsOfJoin(session: SparkSession) extends Rule[LogicalPlan] with
     }
 }
 
-object CaptureAsOfJoin extends PredicateHelper {
+object CaptureAsOfJoin extends PredicateHelper with JoinSelectionHelper {
 
   /** Types whose equality is the equality of their hash-partitioning and ordering (no NaN, -0.0, collation). */
   private def keyTypeSupported(dt: DataType): Boolean = dt match {
@@ -202,9 +204,10 @@ object CaptureAsOfJoin extends PredicateHelper {
       .foreach { case (a, _) => return Left(s"key type ${a.dataType.simpleString}") }
 
     val right = rightOnly.result().reduceOption(And).map(Filter(_, j.right)).getOrElse(j.right)
+    val hint = JoinHint(strategyHint(j.left), strategyHint(j.right))
     // Without a key the shuffled operator would run on one partition: such a join is captured only when its
     // right side goes to the broadcast operator, else Spark keeps it.
-    if (leftKeys.isEmpty && !broadcastable(right, rightAsOf.dataType, broadcastHint(j.right), conf)) {
+    if (leftKeys.isEmpty && !broadcastable(right, rightAsOf.dataType, hint, keyed = false, conf)) {
       return Left("no equality key and the right side is not broadcast")
     }
     val leftPredicate = leftOnly.result().reduceOption(And)
@@ -213,24 +216,35 @@ object CaptureAsOfJoin extends PredicateHelper {
       case _ => (j.left, leftPredicate)
     }
     Right(EnzymeAsOfJoin(left, right, leftKeys, rightKeys, leftAsOf, rightAsOf, direction, exact,
-      hasTolerance, j.asOfCondition, j.orderExpression, j.joinType, leftCondition, broadcastHint(j.right)))
+      hasTolerance, j.asOfCondition, j.orderExpression, j.joinType, leftCondition, hint))
   }
 
   /**
    * Whether the broadcast operator takes a right side: the switch is on, the as-of type has a long form, and
-   * the side is hinted or below `spark.sql.autoBroadcastJoinThreshold` (estimated size).
+   * Spark's `JoinSelection` would broadcast the right side of an equi-join with these hints:
+   *  - a `BROADCAST` hint on the right side: broadcast, whatever its size;
+   *  - else a `SHUFFLE_MERGE` hint on either side, or a `NO_BROADCAST_HASH` hint on the right side: shuffled;
+   *  - else by size: at most `spark.sql.autoBroadcastJoinThreshold` on the estimate, and under adaptive
+   *    execution, on a finished stage's runtime statistics, at most `spark.sql.adaptive.autoBroadcastJoinThreshold`
+   *    (`spark.sql.autoBroadcastJoinThreshold` when that is not set).
+   * A join without an equality key (`keyed` false) is no equi-join: as in Spark, only the `BROADCAST` hint and
+   * the size count.
    */
-  private[asof] def broadcastable(right: LogicalPlan, asOfType: DataType, hint: Boolean, conf: SQLConf): Boolean =
-    conf.getConf(AsOfConf.BROADCAST_ENABLED) && AsOfLong.supported(asOfType) && {
-      val threshold = conf.autoBroadcastJoinThreshold
-      hint || (threshold >= 0 && right.stats.sizeInBytes <= threshold)
-    }
+  private[asof] def broadcastable(right: LogicalPlan, asOfType: DataType, hint: JoinHint, keyed: Boolean,
+      conf: SQLConf): Boolean =
+    conf.getConf(AsOfConf.BROADCAST_ENABLED) && AsOfLong.supported(asOfType) && (
+      hintToBroadcastRight(hint) ||
+        !(keyed && (hintToSortMergeJoin(hint) || hintToNotBroadcastRight(hint))) && canBroadcastBySize(right, conf))
 
-  /** A broadcast hint on the plan, as Spark collects join hints: through unary nodes. */
-  private def broadcastHint(plan: LogicalPlan): Boolean = plan match {
-    case h: ResolvedHint => h.hints.strategy.contains(BROADCAST) || broadcastHint(h.child)
-    case u: UnaryNode => broadcastHint(u.child)
-    case _ => false
+  /**
+   * The join strategy hint of one side, as Spark collects it: through hint and unary nodes, the outermost
+   * strategy wins.
+   */
+  private[asof] def strategyHint(plan: LogicalPlan): Option[HintInfo] = plan match {
+    case h: ResolvedHint if h.hints.strategy.isDefined => Some(HintInfo(strategy = h.hints.strategy))
+    case h: ResolvedHint => strategyHint(h.child)
+    case u: UnaryNode => strategyHint(u.child)
+    case _ => None
   }
 }
 
@@ -256,12 +270,12 @@ object PushLeftFilterThroughAsOfJoin extends Rule[LogicalPlan] with PredicateHel
 }
 
 /**
- * Plans [[EnzymeAsOfJoin]]: the broadcast operator when the right side is small (below
- * `spark.sql.autoBroadcastJoinThreshold`, or hinted) and its as-of type has a long form, else the shuffled
- * sort-merge operator (a join without an equality key is always the broadcast operator). Under adaptive
- * execution the strategy runs again on the plan with finished stages: a right side that already is a
- * broadcast stage stays a broadcast; any other right side is decided again by the same rule, on the stage's
- * statistics.
+ * Plans [[EnzymeAsOfJoin]]: the broadcast operator when Spark would broadcast the right side
+ * ([[CaptureAsOfJoin.broadcastable]]: hints, then the size against the broadcast threshold) and its as-of type
+ * has a long form, else the shuffled sort-merge operator (a join without an equality key is always the
+ * broadcast operator). Under adaptive execution the strategy runs again on the plan with finished stages: a
+ * right side that already is a broadcast stage stays a broadcast; any other right side is decided again by the
+ * same rule, on the stage's runtime statistics (`spark.sql.adaptive.autoBroadcastJoinThreshold`).
  */
 case class AsOfJoinStrategy(session: SparkSession) extends SparkStrategy {
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
@@ -274,7 +288,7 @@ case class AsOfJoinStrategy(session: SparkSession) extends SparkStrategy {
         case _ if j.leftKeys.isEmpty => true
         // under adaptive execution a right side that already is a broadcast stage stays one
         case stage: LogicalQueryStage if stage.physicalPlan.isInstanceOf[BroadcastQueryStageExec] => true
-        case right => CaptureAsOfJoin.broadcastable(right, j.rightAsOf.dataType, j.rightBroadcastHint, conf)
+        case right => CaptureAsOfJoin.broadcastable(right, j.rightAsOf.dataType, j.hint, keyed = true, conf)
       }
       val exec =
         if (broadcast) {
