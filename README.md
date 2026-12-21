@@ -1,8 +1,9 @@
 # Enzyme
 
 A drop-in Spark SQL extension: add a jar and a setting, keep your queries as they are. Each feature (an
-"enzyme", a nod to Spark's Catalyst) is a set of planner rules with its own switch, settings and metrics. The
-first one, `broadcast`, holds broadcast hash joins in a fraction of the memory.
+"enzyme", a nod to Spark's Catalyst) is a set of planner rules with its own switch, settings and metrics:
+`broadcast` holds broadcast hash joins in a fraction of the memory; `asof` (on by default) runs
+`Dataset.joinAsOf` as a broadcast or sort-merge as-of join instead of a correlated subquery.
 
 **Status: 0.1, the first release.** Configuration keys and metric names can still change before 1.0
 (CHANGELOG.md lists every change).
@@ -31,7 +32,7 @@ with it:
 
 ```
 spark-shell \
-  --packages io.github.revhaus:enzyme-spark4.1_2.13:0.1.1 \
+  --packages io.github.revhaus:enzyme-spark4.1_2.13:0.2.0 \
   --conf spark.sql.extensions=io.github.revhaus.enzyme.EnzymeExtensions \
   --conf spark.sql.extendedExplainProviders=io.github.revhaus.enzyme.EnzymeExplainGenerator
 ```
@@ -56,8 +57,8 @@ The plan ends with what the join got:
 == Extended Information (Enzyme) ==
 broadcast:
 broadcast hash join 1: build keys [k]
-  compact relation: CompactLongHashedRelation, dense index, key long, values v2 records, 2000000 keys, 2000000 rows
-  size 22.9 MiB, built-in relation (estimate) 79.3 MiB (compact = 28.9%), built in 307 ms
+  compact relation: CompactLongHashedRelation, dense direct index, key long, values v2 records, 2000000 keys, 2000000 rows
+  size 15.3 MiB, built-in relation (estimate) 79.3 MiB (compact = 19.3%), built in 290 ms
 ```
 
 To compare, run the same query after `SET spark.enzyme.broadcast.enabled=false`.
@@ -68,7 +69,7 @@ No Python package: the same jar and settings, given before the JVM starts.
 
 ```
 pyspark \
-  --packages io.github.revhaus:enzyme-spark4.1_2.13:0.1.1 \
+  --packages io.github.revhaus:enzyme-spark4.1_2.13:0.2.0 \
   --conf spark.sql.extensions=io.github.revhaus.enzyme.EnzymeExtensions \
   --conf spark.sql.extendedExplainProviders=io.github.revhaus.enzyme.EnzymeExplainGenerator
 ```
@@ -80,7 +81,7 @@ the builder instead:
 from pyspark.sql import SparkSession
 
 spark = (SparkSession.builder
-         .config("spark.jars.packages", "io.github.revhaus:enzyme-spark4.1_2.13:0.1.1")
+         .config("spark.jars.packages", "io.github.revhaus:enzyme-spark4.1_2.13:0.2.0")
          .config("spark.sql.extensions", "io.github.revhaus.enzyme.EnzymeExtensions")
          .config("spark.sql.extendedExplainProviders", "io.github.revhaus.enzyme.EnzymeExplainGenerator")
          .getOrCreate())
@@ -114,7 +115,9 @@ Spark keeps a broadcast build side in a `LongHashedRelation` (single long key) o
 The compact relation instead uses:
 
 - instead of an open-addressing hash table, a minimal perfect hash (about 5.4 bytes per key), or a dense table for long keys whose range is mostly used
-  (also keys spaced by a stride, such as hourly timestamps or scaled decimals);
+  (also keys spaced by a stride, such as hourly timestamps or scaled decimals); for unique dense keys no table
+  at all: records of one size at `(key - min) * record size` with a presence bitmap for the holes, or the bitmap
+  alone when nothing but the key is stored;
 - a write-once arena for the rows; keys that can be read back from the row are not stored twice, and build
   sides that consist of the key alone store no rows;
 - compact "v2" records for fixed-width value columns, decoded on a hit.
@@ -122,6 +125,65 @@ The compact relation instead uses:
 The swap is one columnar rule on the broadcast exchange, with and without adaptive query execution. A smaller relation
 also lowers the size that planning sees, so more joins can be broadcast under the same threshold;
 `spark.enzyme.broadcast.planning.builtinSize=true` keeps the plans of vanilla Spark.
+
+## How `asof` works
+
+`Dataset.joinAsOf` (PySpark `DataFrame._joinAsOf`, pandas-on-Spark `merge_asof`, Spark Connect) finds, for every
+left row, the right row with the same keys whose as-of value is closest (backward, forward or nearest, with an
+optional tolerance). Up to Spark 4.3 the DataFrame API plans it as a correlated subquery that compares every
+left row with every right row of its key: minutes for tens of thousands of rows. Spark 4.3 also has a
+sort-merge as-of operator behind an internal flag (off by default), but no broadcast as-of join. With
+the `asof` feature (on by default; `spark.enzyme.asof.enabled=false` turns it off) the join runs as one of two
+operators:
+
+- **broadcast**, when Spark would broadcast the right side of a join: a `BROADCAST` hint on it, or no
+  `SHUFFLE_MERGE`, `SHUFFLE_HASH` or `SHUFFLE_REPLICATE_NL` hint (the last counts for inner joins only: Spark
+  has no cartesian product for an outer join) and a size of at most `spark.sql.autoBroadcastJoinThreshold`
+  (Spark's estimate; under adaptive execution, a finished stage against
+  `spark.sql.adaptive.autoBroadcastJoinThreshold`): the right side becomes per key a run of rows sorted by the
+  as-of value, held in the value formats of the `broadcast` feature; each left row looks its key up and
+  binary-searches the run. The left side is neither shuffled nor sorted.
+- **shuffled sort-merge** otherwise: both sides hash partitioned by the keys and sorted by (keys, as-of value),
+  then one pass per partition with a cursor that only moves forward and keeps three right rows, whatever the
+  size of a key group.
+
+```python
+# trades (sym, ts, ...) and quotes (sym, ts, bid, ask): the last quote at or before each trade
+joined = trades._joinAsOf(quotes, trades.ts, quotes.ts, on="sym", how="left", direction="backward")
+# or with pandas-on-Spark: ps.merge_asof(trades_ps, quotes_ps, on="ts", by="sym")
+```
+
+(In Scala `Dataset.joinAsOf` is `private[sql]`; code in an `org.apache.spark.sql` package can call it.)
+
+Against Spark 4.3.0 on a laptop (backward, inner; best of 3 runs, the slowest Spark runs once): the default
+`joinAsOf` takes 143-326 s at 20,000 rows per side, which Enzyme answers in under 1 s. With the internal sort-merge
+operator turned on, Enzyme's sort-merge is level where every key has few rows and 3x to 100x faster where a key has
+many (5M rows, 1,000 keys: 1.97 s against 68.2 s; a key with half of 200,000 rows: 0.82 s against 111 s). The
+broadcast operator is 7x to 80x faster than Spark's sort-merge (20M x 100k rows: 0.56-0.81 s against 4.1-47 s) and
+faster than Enzyme's own shuffled operator up to the largest size measured, 20M x 10M rows (3.2 s against 5.5 s).
+Broadcast as-of joins exist elsewhere (ClickHouse `ASOF JOIN` over a hash join, kdb+ `aj`, pandas `merge_asof`);
+Enzyme brings one to Spark with Spark's answers.
+
+Answers are those of the running Spark version's `joinAsOf`: the tolerance bound and the exact-match rule are
+Spark's own condition, evaluated on the candidate row (with `allowExactMatches=false` the tolerance bound is
+strict up to Spark 4.3, as in Spark). Where Spark leaves the choice open, Enzyme picks: among right rows with the
+same key and as-of value, any one (`spark.enzyme.asof.ties=any`, the default; `last` / `first` make it
+deterministic); for `nearest`, a row before and a row after at the same distance give the row before (as
+pandas `merge_asof` does). The distance and the tolerance are evaluated on the candidate rows only: where
+Spark's own plan would overflow computing them for another right row of the key (as-of values further apart
+than the type holds, e.g. int values more than 2^31 apart in one key), Spark fails under ANSI mode or may pick
+another row without it, and Enzyme returns the closest row. An overflow on the candidate rows themselves is
+not guarded: under ANSI mode it fails, as in Spark.
+
+Captured: inner and left outer joins whose condition is equalities between the two sides (the keys; boolean,
+integral, decimal, date, timestamp, binary or string keys without a collation) and predicates over one side;
+as-of values of an integral, decimal, date or timestamp type. A join without an equality key is captured only
+when its right side is broadcast. Everything else keeps Spark's plan: float and double keys or as-of values, a
+condition over both sides that is not an equality, null-safe keys, streaming queries, SQL `ASOF JOIN` of
+Spark 4.3 (which has its own operator), and on Spark 3.5 a join whose two sides share a computed column (one
+derived from the same DataFrame, e.g. by `withColumn`, a window or an aggregate, and renamed or re-aliased on
+the right side, as in a self join with `toDF(columns)`): Spark 3.5's analyzer leaves both sides with the same
+attribute there, and Spark's optimizer would then merge them.
 
 ## Raising the broadcast threshold
 
@@ -164,6 +226,8 @@ Every key is a Spark SQL conf, settable per session with `SET`. The ones you are
 | `spark.enzyme.broadcast.planning.builtinSize` | `false` | Report the built-in relation's size to planning (plans as on vanilla Spark). |
 | `spark.enzyme.broadcast.build.threads` | max(1, min(4, cores / 2)) | Threads one build may use on the driver. |
 | `spark.enzyme.broadcast.values.v2.longKey.maxColumns` | `0` | Long-keyed build sides with more stored value columns keep their rows as they are (0 = no limit). |
+| `spark.enzyme.asof.enabled` | `true` | Run `Dataset.joinAsOf` as Enzyme's broadcast or sort-merge as-of join. |
+| `spark.enzyme.asof.ties` | `any` | Right rows with the same key and as-of value: `any` (as Spark), or `last` / `first` by the other right columns read. |
 
 All keys: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 

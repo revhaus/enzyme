@@ -983,21 +983,26 @@ public class CompactIndexTest {
     long[][] ranges = {{Long.MAX_VALUE - 5, Long.MAX_VALUE}, {Long.MIN_VALUE, Long.MIN_VALUE + 5}, {-3, 2},
         {1000, 1005}};
     for (long[] range : ranges) {
-      CompactIndexBuilder builder = new CompactIndexBuilder(true, options(22));
-      for (long k = range[0]; ; k++) {
-        builder.appendLong(k, new byte[8], Mem.BYTE_ARRAY_OFFSET, 8);
-        if (k == range[1]) {
-          break;
+      for (boolean direct : new boolean[] {false, true}) {
+        CompactIndexBuilder.Options o = options(22);
+        o.denseDirect = direct;
+        CompactIndexBuilder builder = new CompactIndexBuilder(true, o);
+        for (long k = range[0]; ; k++) {
+          builder.appendLong(k, new byte[8], Mem.BYTE_ARRAY_OFFSET, 8);
+          if (k == range[1]) {
+            break;
+          }
         }
-      }
-      CompactIndex index = builder.build();
-      assertTrue(index.longIndex().isDense());
-      for (long probe : new long[] {Long.MIN_VALUE, Long.MIN_VALUE + 5, Long.MIN_VALUE + 6, -4, -3, 0, 2, 3, 999,
-          1000, 1005, 1006, Long.MAX_VALUE - 6, Long.MAX_VALUE - 5, Long.MAX_VALUE, 1L << 32, -(1L << 32)}) {
-        boolean inside = probe >= range[0] && probe <= range[1];
-        assertEquals(java.util.Arrays.toString(range) + " " + probe, inside,
-            index.longIndex().denseCandidate(probe) != 0);
-        assertEquals(inside, index.lookupLong(probe) != 0);
+        CompactIndex index = builder.build();
+        assertTrue(index.longIndex().isDense());
+        assertEquals(direct, index.longIndex().isDirect());
+        for (long probe : new long[] {Long.MIN_VALUE, Long.MIN_VALUE + 5, Long.MIN_VALUE + 6, -4, -3, 0, 2, 3, 999,
+            1000, 1005, 1006, Long.MAX_VALUE - 6, Long.MAX_VALUE - 5, Long.MAX_VALUE, 1L << 32, -(1L << 32)}) {
+          boolean inside = probe >= range[0] && probe <= range[1];
+          assertEquals(java.util.Arrays.toString(range) + " " + probe, inside,
+              (direct ? index.longIndex().directCandidate(probe) : index.longIndex().denseCandidate(probe)) != 0);
+          assertEquals(inside, index.lookupLong(probe) != 0);
+        }
       }
     }
   }
@@ -1205,6 +1210,287 @@ public class CompactIndexTest {
           CompactIndex index = checkLong(clue + " growth=" + growth, reference, commonMisses(random), o, random);
           // 160 KB of dense table: never within 5% of a relation of at most ~200 KB
           assertEquals(clue + " growth=" + growth, growth == 100, index.longIndex().isDense());
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- dense direct records, presence bitmap
+
+  /** Unique keys over [base, base + slots) at density {@code density}, rows of {@code rowBytes}. */
+  private static Map<Long, List<byte[]>> denseKeys(Random random, long base, int slots, double density,
+      int rowBytes) {
+    Map<Long, List<byte[]>> reference = new LinkedHashMap<>();
+    for (int i = 0; i < slots; i++) {
+      if (i == 0 || i == slots - 1 || random.nextDouble() < density) {
+        List<byte[]> rows = new ArrayList<>();
+        rows.add(randomRow(random, rowBytes));
+        reference.put(base + i, rows);
+      }
+    }
+    return reference;
+  }
+
+  /** Misses next to and inside the range: every hole, both neighbours of the range, and far keys. */
+  private static long[] denseMisses(Random random, long base, int slots) {
+    long[] common = commonMisses(random);
+    long[] misses = new long[common.length + slots + 2];
+    System.arraycopy(common, 0, misses, 0, common.length);
+    for (int i = 0; i < slots; i++) {
+      misses[common.length + i] = base + i;
+    }
+    misses[common.length + slots] = base - 1;
+    misses[common.length + slots + 1] = base + slots;
+    return misses;
+  }
+
+  @Test
+  public void directLayoutPlacesEveryRecordInItsOwnWords() {
+    for (int shift : new int[] {3, 4, 5, 7, 17, 22}) {
+      for (int words : new int[] {0, 1, 2, 3, 5, 7, 19}) {
+        int slotShift = LongIndex.directSlotShift(words, shift);
+        if (words >= Arena.usableWords(shift)) {
+          assertEquals(-1, slotShift);
+          continue;
+        }
+        assertTrue(slotShift >= 0);
+        long slots = words == 0 ? 1000 : Math.min(5000, (3L << slotShift) + 7);
+        long chunks = LongIndex.directChunks(slots, words, shift);
+        long previousEnd = 1;
+        for (long slot = 0; slot < slots; slot++) {
+          long position = LongIndex.directPosition(slot, words, shift, slotShift);
+          long chunk = position >>> shift;
+          long index = position & ((1L << shift) - 1);
+          String clue = "shift=" + shift + " words=" + words + " slot=" + slot;
+          if (words == 0) {
+            assertEquals(clue, 1, position);
+            continue;
+          }
+          assertTrue(clue, chunk < chunks && index >= 1);
+          assertTrue(clue, index + words <= LongIndex.directChunkWords(chunk, slots, words, shift));
+          assertTrue(clue, index + words <= Arena.usableWords(shift));
+          // records follow each other; a new chunk starts at word 1
+          assertTrue(clue, position == previousEnd || (index == 1 && chunk == ((previousEnd - 1) >>> shift) + 1));
+          previousEnd = position + words;
+        }
+      }
+    }
+  }
+
+  @Test
+  public void denseDirectRecordsAtEveryDensity() throws Exception {
+    Random random = new Random(2026);
+    for (int shift : new int[] {4, 6, 22}) {
+      for (int rowBytes : new int[] {8, 16, 24, 40}) {
+        for (double density : new double[] {1.0, 0.95, 0.7, 0.5, 0.35}) {
+          long base = random.nextBoolean() ? 1000 : Long.MAX_VALUE - 3000;
+          int slots = 1500 + random.nextInt(1000);
+          Map<Long, List<byte[]>> reference = denseKeys(random, base, slots, density, rowBytes);
+          long[] misses = denseMisses(random, base, slots);
+          String clue = "shift=" + shift + " rowBytes=" + rowBytes + " density=" + density;
+          CompactIndexBuilder.Options table = options(shift);
+          table.denseDirect = false;
+          CompactIndex dense = checkLong(clue + " table", reference, misses, table, random);
+          assertTrue(clue, dense.longIndex().isDense() && !dense.longIndex().isDirect());
+          CompactIndexBuilder.Options forced = options(shift);
+          forced.forceDenseDirect = true;
+          CompactIndex direct = checkLong(clue + " forced", reference, misses, forced, random);
+          assertTrue(clue, direct.longIndex().isDirect() && direct.header().direct);
+          assertEquals(clue, reference.size() < slots, direct.longIndex().hasPresence());
+          assertEquals(clue, 0, direct.layout().longHeadWords);
+          CompactIndex chosen = checkLong(clue + " default", reference, misses, options(shift), random);
+          // the memory rule: direct only when it is not larger than the dense table with its arena; with large
+          // chunks (the build-peak allowance covers these small builds) exactly then
+          String sizes = clue + " " + direct.sizeInBytes() + " vs " + dense.sizeInBytes();
+          if (chosen.longIndex().isDirect()) {
+            assertTrue(sizes, direct.sizeInBytes() <= dense.sizeInBytes());
+          }
+          if (shift == 22) {
+            assertEquals(sizes, direct.sizeInBytes() <= dense.sizeInBytes(), chosen.longIndex().isDirect());
+          }
+          assertTrue(clue, chosen.sizeInBytes() <= dense.sizeInBytes());
+        }
+      }
+    }
+  }
+
+  @Test
+  public void denseDirectRuleAndNote() throws Exception {
+    // 8-byte rows: the limit is density 1 - 3.875 / 8 = 0.52; 40-byte rows: 0.90
+    for (int rowBytes : new int[] {8, 40}) {
+      for (double density : new double[] {0.98, 0.6, 0.4}) {
+        Random random = new Random(7);
+        CompactIndexBuilder builder = new CompactIndexBuilder(true, options(22));
+        int n = 0;
+        for (int i = 0; i < 100_000; i++) {
+          if (i == 0 || i == 99_999 || random.nextDouble() < density) {
+            builder.appendLong(i, randomRow(random, rowBytes), Mem.BYTE_ARRAY_OFFSET, rowBytes);
+            n++;
+          }
+        }
+        CompactIndex index = builder.build();
+        double limit = 1 - 3.875 / rowBytes;
+        String clue = "rowBytes=" + rowBytes + " density=" + density;
+        assertEquals(clue, (double) n / 100_000 >= limit + 0.01, index.longIndex().isDirect());
+        if (index.longIndex().isDirect()) {
+          assertEquals(clue, null, builder.denseDirectNote());
+        } else {
+          assertTrue(clue, builder.denseDirectNote().startsWith("direct records not used"));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void denseDirectOnlyForUniqueFixedSizeStride1Builds() throws Exception {
+    Random random = new Random(11);
+    // rows of different sizes, duplicate keys, a stride: the dense table
+    Map<Long, List<byte[]>> varRows = denseKeys(random, 0, 2000, 1.0, -1);
+    assertFalse(checkLong("var", varRows, commonMisses(random), options(22), random).longIndex().isDirect());
+    Map<Long, List<byte[]>> dups = denseKeys(random, 0, 2000, 1.0, 16);
+    dups.get(5L).add(randomRow(random, 16));
+    assertFalse(checkLong("dups", dups, commonMisses(random), options(22), random).longIndex().isDirect());
+    Map<Long, List<byte[]>> strided = new LinkedHashMap<>();
+    for (int i = 0; i < 2000; i++) {
+      List<byte[]> rows = new ArrayList<>();
+      rows.add(randomRow(random, 16));
+      strided.put(7L * i, rows);
+    }
+    CompactIndex s = checkLong("strided", strided, commonMisses(random), options(22), random);
+    assertTrue(s.longIndex().isStrided() && !s.longIndex().isDirect());
+    // records of no bytes have no records to place: the dense table
+    Map<Long, List<byte[]>> empty = denseKeys(random, 0, 2000, 1.0, 0);
+    assertFalse(checkLong("empty rows", empty, commonMisses(random), options(22), random).longIndex().isDirect());
+  }
+
+  @Test
+  public void presenceBitmapForKeyOnlyBuilds() throws Exception {
+    Random random = new Random(12);
+    for (double density : new double[] {1.0, 0.9, 0.31}) {
+      for (boolean dedupe : new boolean[] {false, true}) {
+        String clue = "density=" + density + " dedupe=" + dedupe;
+        Map<Long, List<byte[]>> reference = denseKeys(random, -1000, 5000, density, 0);
+        if (dedupe) {
+          // null-aware builds keep one row per key
+          reference.get(-1000L).add(new byte[0]);
+        }
+        CompactIndexBuilder.Options o = options(22);
+        o.storeValues = false;
+        o.dedupe = dedupe;
+        CompactIndex index = checkLong(clue, reference, denseMisses(random, -1000, 5000), o, random);
+        assertTrue(clue, index.longIndex().isDirect());
+        assertEquals(clue, reference.size() < 5000, index.longIndex().hasPresence());
+        for (long k = -1100; k < 4100; k++) {
+          assertEquals(clue + " " + k, reference.containsKey(k), index.longIndex().directContains(k));
+          assertEquals(clue + " " + k, reference.containsKey(k), index.lookupLong(k) != 0);
+        }
+        assertFalse(index.longIndex().directContains(Long.MIN_VALUE) || index.longIndex().directContains(Long.MAX_VALUE));
+        // the bitmap (1 bit per slot) or nothing, instead of the 4-byte table
+        long expected = 16 + (reference.size() < 5000 ? 16 + 8 * ((5000 + 63) / 64) : 0);
+        assertEquals(clue, expected, index.indexSizeInBytes());
+        CompactIndexBuilder.Options table = options(22);
+        table.storeValues = false;
+        table.dedupe = dedupe;
+        table.denseDirect = false;
+        CompactIndex dense = checkLong(clue, reference, denseMisses(random, -1000, 5000), table, random);
+        assertEquals(clue, 16 + 4 * 5000, dense.indexSizeInBytes());
+      }
+    }
+    // a tiny range with a hole: the bitmap array would be larger than the table ({0, 2}: 3 slots)
+    Map<Long, List<byte[]>> tiny = new LinkedHashMap<>();
+    tiny.put(0L, new ArrayList<>(java.util.Collections.singletonList(new byte[0])));
+    tiny.put(2L, new ArrayList<>(java.util.Collections.singletonList(new byte[0])));
+    CompactIndexBuilder.Options t = options(22);
+    t.storeValues = false;
+    assertFalse(checkLong("tiny", tiny, commonMisses(random), t, random).longIndex().isDirect());
+    // duplicate keys without dedupe keep their row counts: the dense table
+    Map<Long, List<byte[]>> dups = denseKeys(random, 0, 3000, 1.0, 0);
+    dups.get(7L).add(new byte[0]);
+    CompactIndexBuilder.Options o = options(22);
+    o.storeValues = false;
+    assertFalse(checkLong("dups", dups, commonMisses(random), o, random).longIndex().isDirect());
+  }
+
+  @Test
+  public void corruptDenseDirectInputsAreRejected() throws Exception {
+    Random random = new Random(13);
+    CompactIndexBuilder.Options o = options(5);
+    o.forceDenseDirect = true;
+    Map<Long, List<byte[]>> reference = denseKeys(random, 100, 700, 0.8, 16);
+    CompactIndex index = checkLong("corrupt", reference, commonMisses(random), o, random);
+    assertTrue(index.longIndex().hasPresence());
+    byte[] good = TestSupport.serialize(index);
+    // the flags byte follows the stride: magic, version, 3 bytes, 2 ints, 6 longs
+    int flags = 4 + 4 + 3 + 8 + 48;
+    assertEquals(3, good[flags]);
+    for (int bad : new int[] {1, 2, 4, 7}) {
+      byte[] copy = good.clone();
+      copy[flags] = (byte) bad;
+      try {
+        TestSupport.deserialize(copy);
+        fail("flags " + bad);
+      } catch (IOException expected) {
+        // rejected
+      }
+    }
+    // a reversed range whose difference wraps to the slot count of a valid one
+    CompactIndexBuilder.Options two = options(22);
+    two.storeValues = false;
+    CompactIndexBuilder b2 = new CompactIndexBuilder(true, two);
+    b2.appendLong(Long.MIN_VALUE, null, 0, 0);
+    b2.appendLong(Long.MIN_VALUE + 1, null, 0, 0);
+    CompactIndex pair = b2.build();
+    assertTrue(pair.longIndex().isDirect() && !pair.longIndex().hasPresence());
+    byte[] reversed = TestSupport.serialize(pair);
+    java.nio.ByteBuffer header = java.nio.ByteBuffer.wrap(reversed);
+    int minAt = 4 + 4 + 3 + 8 + 24;
+    header.putLong(minAt, Long.MAX_VALUE).putLong(minAt + 8, Long.MIN_VALUE);
+    try {
+      TestSupport.deserialize(reversed);
+      fail("reversed range");
+    } catch (IOException expected) {
+      // rejected
+    }
+    // a key bit more or less in the bitmap (its last word ends the stream)
+    for (int bit = 0; bit < 64; bit += 21) {
+      byte[] copy = good.clone();
+      copy[copy.length - 8 + bit / 8] ^= (byte) (1 << (bit % 8));
+      try {
+        TestSupport.deserialize(copy);
+        fail("bitmap bit " + bit);
+      } catch (IOException expected) {
+        assertTrue(expected.getMessage(), expected.getMessage().contains("presence bitmap"));
+      }
+    }
+  }
+
+  @Test
+  public void denseDirectKeepsTheTableWhenScatteredRowsWouldDoubleTheBuildPeak() throws Exception {
+    // rows that hold their key (word 0): the dense table keeps the arrival-order arena as it is, so a direct
+    // pass over scattered keys would hold both arenas at once (Codex review, pass 3)
+    for (boolean scattered : new boolean[] {false, true}) {
+      CompactIndexBuilder.Options o = options(12);
+      o.rowKey = new RowKey(new int[] {0}, new int[] {64}, new int[] {64});
+      CompactIndexBuilder builder = new CompactIndexBuilder(true, o);
+      int n = 65536;
+      for (int i = 0; i < n; i++) {
+        long key = scattered ? (long) (i % 64) * 1024 + i / 64 : i;
+        byte[] row = new byte[16];
+        java.nio.ByteBuffer.wrap(row).order(java.nio.ByteOrder.LITTLE_ENDIAN).putLong(0, key).putLong(8, ~key);
+        builder.appendLong(key, row, Mem.BYTE_ARRAY_OFFSET, 16);
+      }
+      CompactIndex index = builder.build();
+      String clue = "scattered=" + scattered;
+      assertEquals(clue, !scattered, index.longIndex().isDirect());
+      if (scattered) {
+        assertTrue(clue, builder.denseDirectNote().contains("peak"));
+      }
+      for (long k = -5; k < n + 5; k++) {
+        long p = index.lookupLong(k);
+        assertEquals(clue + " " + k, k >= 0 && k < n, p != 0);
+        if (p != 0) {
+          List<byte[]> rows = TestSupport.rows(index, p);
+          assertEquals(k, java.nio.ByteBuffer.wrap(rows.get(0)).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(0));
         }
       }
     }

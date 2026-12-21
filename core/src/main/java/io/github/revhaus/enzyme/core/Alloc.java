@@ -20,6 +20,7 @@ import java.util.Arrays;
 public final class Alloc {
   public static final String ARENA_CHUNK = "arena chunk";
   public static final String DENSE_TABLE = "dense index table";
+  public static final String PRESENCE_BITMAP = "presence bitmap";
   public static final String ENTRY_TABLE = "entry table";
   public static final String PILOTS = "perfect hash pilots";
   public static final String STAGED_KEYS = "staged keys";

@@ -54,8 +54,8 @@ Build the jar for your Spark and Scala version (sbt 1.11, JDK 17; `<version>` co
 ## Configuration
 
 All keys are Spark SQL confs (settable per session with `SET`; the public ones are listed by `SET -v`). Keys of a feature are
-`spark.enzyme.<feature>.*`. There is no global `spark.enzyme.enabled` yet: with one feature it would duplicate
-`spark.enzyme.broadcast.enabled`; it will be added with the second feature if a single switch is useful.
+`spark.enzyme.<feature>.*`. There is no global `spark.enzyme.enabled`: each feature has its own switch, `spark.enzyme.broadcast.enabled`
+(on by default) and `spark.enzyme.asof.enabled` (on by default).
 
 ### `broadcast`
 
@@ -69,6 +69,7 @@ All keys are Spark SQL confs (settable per session with `SET`; the public ones a
 | `spark.enzyme.broadcast.dateAsLong.enabled` | `true` | Index a single date / timestamp / timestamp_ntz / decimal(p <= 18) key as a long. |
 | `spark.enzyme.broadcast.dense.minDensity` | `0.3` | Long keys use the dense table (4 bytes per value of the key range, or per stride when all keys are `min + i * stride`) when more than this share of the range is used, else the perfect hash. A range of at most 1,024 values is always dense. |
 | `spark.enzyme.broadcast.dense.strided.enabled` | `true` | Long keys that are all `min + i * stride` (hourly timestamps, scaled decimals, ids with a step) may use the dense table with one slot per stride. `false` = only consecutive ranges. |
+| `spark.enzyme.broadcast.dense.direct.enabled` | `true` | Dense long keys without duplicates (consecutive ranges, not strided) drop the dense table. Build sides whose values are records of one size (v2 records, or fixed-size rows) keep each record at `(key - min) * record size`, with a presence bitmap (1 bit per value of the range) when the keys leave holes, whenever that is not larger than the dense table with its records (8-byte records from about 52% of the range used, 16-byte from 76%) and the build, replayed from the order the rows arrived in, would not hold much more memory at its peak than the table's build (rows arriving in key order: yes; scattered: usually not); build sides without stored values (semi / anti / existence joins, `NOT IN`) keep only the bitmap, or nothing when the keys fill the range. `false` = the dense table for every dense build (the 0.1 layout). |
 | `spark.enzyme.broadcast.keyFromRow.enabled` | `true` | Perfect-hash long keys are not stored when they can be read back from the stored row. |
 | `spark.enzyme.broadcast.planning.builtinSize` | `false` | Report to planning the size Spark's built-in relation would have (plans and `spark.sql.maxBroadcastTableSize` behave as on vanilla Spark). |
 | `spark.enzyme.broadcast.observability.builtinSize` | `true` | Estimate the size Spark's built-in relation would have, for the `built-in relation size` metric and EXPLAIN (about 1% of build time); false skips it unless `planning.builtinSize` is on. |
@@ -81,3 +82,14 @@ All keys are Spark SQL confs (settable per session with `SET`; the public ones a
 | `spark.enzyme.broadcast.startupCheck` | `plan` | Self-check on first use: `plan` (plans a trivial join without and with AQE's stage rule, runs no job; one warning if the mode is not swapped) or `off`. The former `run` mode was removed; the value is rejected. See [OBSERVABILITY.md](OBSERVABILITY.md). |
 | `spark.enzyme.broadcast.dense.maxGrowth` | `0.0` | Internal: long keys below `dense.minDensity` still get the dense table when it is at most (1 + this) times the perfect-hash relation's estimated size; 0 = only the density rule. |
 | `spark.enzyme.broadcast.verify` | `false` | Internal, tests only: build Spark's built-in relation too and compare every key and row. |
+
+### `asof`
+
+As-of joins built with `Dataset.joinAsOf` (PySpark `DataFrame._joinAsOf`, pandas-on-Spark `merge_asof`, Spark
+Connect). On by default; README "How `asof` works" lists what is captured.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `spark.enzyme.asof.enabled` | `true` | When true, supported as-of joins run as Enzyme's broadcast as-of join or shuffled sort-merge as-of join instead of Spark's correlated subquery. Read when the query is analyzed: a DataFrame keeps the plan it was analyzed with. On Spark 4.3 the join is captured also when Spark's internal `spark.sql.join.sortMergeAsOfJoin.enabled` is true; set this key to `false` to run Spark's own sort-merge as-of operator. |
+| `spark.enzyme.asof.broadcast.enabled` | `true` | Broadcast the right side when Spark's join selection would: a `BROADCAST` hint on it, or, without a `SHUFFLE_MERGE` or `SHUFFLE_HASH` hint (either side), a `SHUFFLE_REPLICATE_NL` hint (either side of an inner join; Spark ignores it on an outer join), a size of at most `spark.sql.autoBroadcastJoinThreshold` (Spark's estimate; under adaptive execution a finished stage's runtime size against `spark.sql.adaptive.autoBroadcastJoinThreshold`, falling back to `spark.sql.autoBroadcastJoinThreshold`); and the as-of type is integral, date, timestamp, timestamp_ntz or decimal with up to 18 digits. `false`: every captured join is shuffled (and joins without an equality key keep Spark's plan). |
+| `spark.enzyme.asof.ties` | `any` | Several right rows with the same key and as-of value: `any` returns one of them, as Spark does (no extra sort; which one may change between runs). `last` / `first`: the last / first of them in the ascending order of the other right columns the query reads (sortable types only), so the answer does not depend on scan or shuffle order. The winner depends on which right columns the query reads: a query that reads other columns of the right side may get another row of the tie. |

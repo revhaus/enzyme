@@ -88,6 +88,18 @@ object CompactConf extends Logging {
     .booleanConf
     .createWithDefault(true)
 
+  val DENSE_DIRECT_ENABLED = buildConf("dense.direct.enabled")
+    .doc("Dense long keys without duplicates (stride 1) drop the dense table: a build side whose values are " +
+      "stored as records of one size keeps them at (key - min key) * record size, with a presence bitmap (one " +
+      "bit per value of the key range) when the keys leave holes, whenever that is not larger than the dense " +
+      "table with its records (for 8-byte records from about 52% density on) and its build would not peak " +
+      "much above the table's (rows arriving in key order); a build side without stored " +
+      "values (semi, anti and existence joins, NOT IN) keeps only the bitmap, or nothing when the keys fill the " +
+      "range. A hit reads the record without the table load. When false every dense build keeps the table.")
+    .version("0.2.0")
+    .booleanConf
+    .createWithDefault(true)
+
   val DENSE_MAX_GROWTH = buildConf("dense.maxGrowth")
     .internal()
     .doc("Long keys below dense.minDensity still get the dense table when the relation with it is at most " +
@@ -236,6 +248,7 @@ object CompactConf extends Logging {
     denseMinDensity = conf.getConf(DENSE_MIN_DENSITY),
     denseMaxGrowth = conf.getConf(DENSE_MAX_GROWTH),
     denseStrided = conf.getConf(DENSE_STRIDED_ENABLED),
+    denseDirect = conf.getConf(DENSE_DIRECT_ENABLED),
     keyFromRowEnabled = conf.getConf(KEY_FROM_ROW_ENABLED),
     stockLikeSize = conf.getConf(PLANNING_BUILTIN_SIZE),
     builtinSizeEstimate = conf.getConf(OBSERVABILITY_BUILTIN_SIZE),

@@ -25,6 +25,24 @@ Measured on a laptop (Apple M2, local mode, AC power, interleaved rounds) and on
   17 fixed-width value columns (1M rows) 0.36 with a long key and 0.39 with a string key; rows with two string
   columns about 0.9.
 
+- **Dense direct records** (0.2, `dense.direct.enabled`): dense unique long keys without the dense table.
+  10M keys, against the 0.1 layout: a key and a bigint 120 -> 80 MB, four fixed-width columns 200 -> 160 MB,
+  70% of the range used 137 -> 116 MB (with four columns at 70% the build keeps the table: direct records would
+  be larger); key-only build sides 40 MB -> 0 (the whole range) and 100 -> 3.1 MB (40% of the range: the
+  presence bitmap). Probes, 0.1 layout -> dense direct, 90% / 10% hits: 10M keys 37.9 -> 22.5 / 8.7 -> 4.4 ns
+  (a bigint), 44.2 -> 29.1 / 9.7 -> 5.5 ns (four columns), 38.7 -> 26.0 ns (70% of the range), key-only
+  15.6 -> 4.3 ns (22.8 -> 4.9 ns at 40% of the range); 1M keys 5.6 -> 4.9 ns (a bigint), 11.3 -> 7.9 ns (four
+  columns), key-only on par (4.3 ns). TPC-DS SF 10 at a 200 MiB threshold: 196 of 467 broadcast relations take
+  it; v2-record relations shrink to a median 0.68 of their 0.1 size, key-only ones to 0.22, relations that keep
+  fixed-size rows to 0.91; results identical. The build peaks lower too when the keys arrive roughly in order: 5M
+  rows of a key and three numeric columns, 302 -> 262 MiB above the heap without a build (0.87); with the keys
+  scattered, and for builds that keep the dense table or another index, the peak is as in 0.1.
+- **As-of joins** (0.2, `asof`): times in README "How `asof` works" (Spark 4.3.0, laptop). The broadcast as-of
+  relation takes about 16 bytes per right row with an int key, a long as-of value and two 8-byte columns (5M
+  rows: 76 MiB, built in 0.5-0.65 s with 4 threads). Its build peaks at 541 MiB above the heap without a
+  build, about what Spark's own broadcast hash join of the same rows needs (527 MiB, for a 256 MiB relation):
+  most of the peak is the rows Spark collects on the driver for any broadcast.
+
 Probe, build and size numbers: one JMH run on an Apple M2 Pro (10 cores, 16 GB, AC power), Temurin JDK 17.0.21,
 Spark 4.1.4, 2 forks; probes 3 x 2 s warm-up and 5 x 2 s measurement, builds 8 warm-up and 10 measured single
 builds. Reproduce with `scripts/bench/run_jmh.sh` (bench/README.md).
