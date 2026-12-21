@@ -8,7 +8,8 @@ do not compile it, and it is not published.
 | benchmark | what it measures |
 |---|---|
 | `ProbeBenchmark` | ns per probe key: sparse long, dense long, strided long (hourly timestamps), string and composite (two bigint) keys; 100k, 1M, 10M unique keys; hit rate 10% and 90% |
-| `DensityProbeBenchmark` | long keys at 25%, 12.5% and 6.25% density: the perfect hash the build takes against a forced dense table |
+| `DensityProbeBenchmark` | long keys at 25%, 12.5% and 6.25% density: the perfect hash the build takes against a forced dense table and forced dense direct records |
+| `DenseDirectProbeBenchmark` | dense unique long keys (full range, 70%, 40%) with a bigint, four fixed-width columns or the key alone: the dense table (`dense.direct.enabled=false`) against what the build picks (dense direct records, presence bitmap); 1M and 10M keys, hit rate 10% and 90% |
 | `WideRowProbeBenchmark` | sparse long key with 1 to 17 fixed-width value columns: v2 records (decoded on every hit), rows kept as they are, built-in |
 | `BuildBenchmark` | ms per build from rows generated up front, with `spark.enzyme.broadcast.build.threads` = 1, 2, 4 |
 | `RelationSizes` (a main, not JMH) | `estimatedSize` of the built-in relation (as built and after serialization) and of Enzyme's |

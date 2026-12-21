@@ -6,6 +6,8 @@ package org.apache.spark.sql.execution.joins
 
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.spark.SparkConf
+import org.apache.spark.serializer.{JavaSerializer, KryoSerializer}
 import org.apache.spark.sql.types._
 
 import io.github.revhaus.enzyme.core.FormatHeader
@@ -125,6 +127,64 @@ class CompactRelationEquivalenceSuite extends AnyFunSuite {
       val tiny = compare(Shape(Seq(LongType), Seq(LongType), 3, keyDomain = 1000), seed)
       assert(tiny.index.header().keyMode == FormatHeader.KEY_LONG_DENSE)
     }
+  }
+
+  test("dense direct records and presence bitmaps answer like stock, also after serialization") {
+    val kryoConf = new SparkConf(false)
+      .set("spark.kryo.registrationRequired", "true")
+      .set("spark.kryo.registrator", "io.github.revhaus.enzyme.EnzymeKryoRegistrator")
+    val serializers = Seq(new JavaSerializer(new SparkConf(false)).newInstance(), new KryoSerializer(kryoConf).newInstance())
+    val seen = scala.collection.mutable.Map[String, Int]().withDefaultValue(0)
+    for (seed <- seeds; keyType <- Seq(LongType, IntegerType, DateType, TimestampType, DecimalType(18, 0));
+        extras <- Seq(Seq(LongType), Seq(IntegerType, DoubleType, DateType, BooleanType), Nil);
+        fill <- Seq(1.0, 0.8, 0.4); typed <- Seq(false, true)) {
+      val rows = 1500
+      // null-aware builds (key-only here) with a null key are Spark's all-null-keys singleton: no null keys
+      val shape = Shape(Seq(keyType), extras, rows, 0, nullKeyShare = if (extras.isEmpty) 0.0 else 0.02,
+        nullValueShare = 0.1,
+        keyDomain = (rows / fill).toInt)
+      val side = new BuildSide(shape, seed)
+      for ((variant, c) <- Seq(
+          "default" -> conf,
+          "small chunks" -> smallChunks.copy(chunkShift = 6),
+          "forced" -> conf.copy(tuneIndex = _.forceDenseDirect = true),
+          "off" -> conf.copy(denseDirect = false));
+          nullAware <- Seq(false, true) if !nullAware || extras.isEmpty) {
+        val clue = s"${side.describe} fill=$fill typed=$typed $variant nullAware=$nullAware"
+        val stock = side.stock(nullAware)
+        val compact = if (typed) side.compactTyped(c, nullAware) else side.compact(c, nullAware)
+        val state = compactState(compact)
+        val index = state.index.longIndex()
+        assert(index != null && index.isDense && !index.isStrided, clue)
+        val records = state.index.header().valueMode != FormatHeader.VALUE_NONE
+        if (variant == "off") {
+          assert(!index.isDirect, clue)
+        } else if (variant == "forced" || !records) {
+          // forced: every unique build of records of one size; no stored values: always (the bitmap is smaller)
+          assert(index.isDirect, clue)
+        }
+        if (index.isDirect) {
+          seen(if (records) "records" else "bitmap") += 1
+          if (index.hasPresence) seen("presence") += 1
+          assert(index.hasPresence == (state.index.numKeys() < state.index.header().denseMax -
+            state.index.header().denseMin + 1), clue)
+        } else {
+          seen("table") += 1
+        }
+        val copies = Seq(compact, compact.asReadOnlyCopy()) ++ (compact match {
+          case l: CompactLongHashedRelation =>
+            if (index.isDirect) assert(l.asReadOnlyCopy().getClass.getSimpleName.startsWith("Direct"), clue)
+            Seq(l.genericCopy())
+          case _ => Nil
+        }) ++ serializers.map(ser => ser.deserialize[HashedRelation](ser.serialize(compact)))
+        for ((relation, i) <- copies.zipWithIndex) {
+          assertSameAnswers(s"$clue (relation $i)", stock, relation, side, valuesMatter = !nullAware)
+        }
+        stock.close()
+        compact.close()
+      }
+    }
+    assert(seen("records") >= 50 && seen("bitmap") >= 50 && seen("presence") >= 50 && seen("table") >= 50, seen)
   }
 
   test("strided keys (hourly timestamps, scaled decimals) use a strided dense table") {

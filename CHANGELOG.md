@@ -6,6 +6,22 @@ versions follow [early semantic versioning](https://www.scala-lang.org/blog/2021
 
 ## [Unreleased]
 
+### Added
+- Dense direct records for broadcast relations with dense long keys (`spark.enzyme.broadcast.dense.direct.enabled`,
+  on by default). A build side whose keys are unique and cover most of a consecutive range drops the dense
+  table (4 bytes per value of the range): records of one size are kept at `(key - min) * record size`, with a
+  presence bitmap (1 bit per value of the range) when the keys leave holes. It is used per build whenever it is
+  not larger than the dense table with its records (for 8-byte records from about 52% of the range used, for
+  16-byte records from 76%) and its build does not peak much above the table's (rows arriving roughly in key
+  order, as a dimension scan does). Build sides without stored values (semi, anti and existence joins, `NOT IN`) keep
+  only the bitmap instead of the table, 32 times smaller, or nothing when the keys fill the range. A hit reads
+  the record without the table load. EXPLAIN names the index `dense direct` or `dense direct + presence bitmap`,
+  and says why a dense build that could have had direct records kept the table.
+
+### Changed
+- The serialized relation format is version 6 (dense direct relations). Driver and executors must run the same
+  Enzyme build, as before.
+
 ## [0.1.1] - 2026-12-10
 
 ### Fixed

@@ -78,6 +78,8 @@ jmh probe-small 4g "$PKG.ProbeBenchmark\\." "${PROBE_JMH[@]}" -p rows=100000,100
 jmh probe-10m 8g "$PKG.ProbeBenchmark\\." "${PROBE_JMH[@]}" -p rows=10000000
 # long keys between the dense rule (30%) and 6% density: perfect hash vs a forced dense table
 jmh density 8g "$PKG.DensityProbeBenchmark\\." "${PROBE_JMH[@]}"
+# dense unique long keys: the dense table (0.1 layout) vs dense direct records / presence bitmap
+jmh dense-direct 8g "$PKG.DenseDirectProbeBenchmark\\." "${PROBE_JMH[@]}"
 # wide fixed-width rows with a long key: v2 records decoded on every hit vs rows kept vs built-in
 jmh wide-100k 4g "$PKG.WideRowProbeBenchmark\\." "${PROBE_JMH[@]}" -p rows=100000
 jmh wide-1m 4g "$PKG.WideRowProbeBenchmark\\." "${PROBE_JMH[@]}" -p rows=1000000 -p columns=4,17

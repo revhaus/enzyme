@@ -14,10 +14,13 @@ spark.sql.extendedExplainProviders=io.github.revhaus.enzyme.EnzymeExplainGenerat
 `EXPLAIN`, `Dataset.explain()` and the plan description in the SQL tab of the UI then end with a block
 `== Extended Information (Enzyme) ==`. For every broadcast hash join it says:
 
-- after the broadcast has run: whether the compact relation was built (class, index kind `dense` or
-  `perfect hash`, how the key is indexed, how the values are kept, keys, rows, size, the estimated size of
-  Spark's built-in relation for the same rows, build time), or Spark's built-in relation with the fallback
-  reason (`minRows`, `perfectHash`, `arenaTooLarge`, `unitTooLarge`, `groupTooLarge`, ...);
+- after the broadcast has run: whether the compact relation was built (class, index kind: `perfect hash`,
+  `dense`, `dense (stride N)`, `dense direct` or `dense direct + presence bitmap` (no dense table, see
+  `dense.direct.enabled`; a dense build that could have had direct records says why it kept the table, e.g.
+  `dense (direct records not used: 1.12x the dense table's size at density 0.48)`), how the key is indexed,
+  how the values are kept, keys, rows, size, the estimated size of Spark's built-in relation for the same
+  rows, build time), or Spark's built-in relation with the fallback reason (`minRows`, `perfectHash`,
+  `arenaTooLarge`, `unitTooLarge`, `groupTooLarge`, ...);
 - before it has run: `compact mode; not built yet` (without AQE) or `pending` (with AQE the mode is swapped
   when the broadcast stage is created), with how the key will be indexed;
 - when the exchange was not swapped: why (`spark.enzyme.broadcast.enabled=false`, the extension not
@@ -30,8 +33,8 @@ page):
 == Extended Information (Enzyme) ==
 broadcast:
 broadcast hash join 1: build keys [k]
-  compact relation: CompactLongHashedRelation, dense index, key long, values v2 records, 100 keys, 100 rows
-  size 1592.0 B, built-in relation (estimate) 1024.8 KiB (compact = 0.2%), built in 3 ms
+  compact relation: CompactLongHashedRelation, dense direct index, key long, values v2 records, 100 keys, 100 rows
+  size 1192.0 B, built-in relation (estimate) 1024.8 KiB (compact = 0.1%), built in 3 ms
 ```
 
 ## The same report on Spark 3.5

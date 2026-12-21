@@ -132,7 +132,7 @@ class CompactExchangeMetricsSuite extends CompactSessionTestBase {
       val dense = spark.range(0, 10000).toDF("k").join(broadcast(spark.range(0, 3000).toDF("k")), "k")
       dense.collect()
       val r = exchanges(dense).head.asInstanceOf[CompactBroadcastExchangeExec].compactMode.lastReport.get
-      assert(r.isCompact && r.index == "dense" && r.key == "long" && r.values == "rebuilt from the key", r)
+      assert(r.isCompact && r.index == "dense direct" && r.key == "long" && r.values == "rebuilt from the key", r)
       assert(r.keys == 3000 && r.rows == 3000 && r.sizeBytes > 0 && r.builtinSizeEstimate > r.sizeBytes, r)
       assert(r.reportedSize == r.sizeBytes && r.buildNanos > 0, r)
 

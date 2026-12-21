@@ -220,7 +220,9 @@ class CompactLongHashedRelation private[joins] (private var state: CompactRelati
   override def toString: String =
     s"CompactLongHashedRelation(keys=${index.numKeys()}, rows=${index.numRows()}, " +
       s"dense=${index.longIndex().isDense}, key=${if (index.longIndex().isDense) {
-        if (index.longIndex().stride() > 1) s"slot/${index.longIndex().stride()}" else "slot"
+        if (index.longIndex().isDirect) {
+          if (index.longIndex().hasPresence) "slot, direct, presence bitmap" else "slot, direct"
+        } else if (index.longIndex().stride() > 1) s"slot/${index.longIndex().stride()}" else "slot"
       } else
         if (index.layout().rowKey == null) "stored" else index.layout().rowKey.toString}, " +
       s"layout=${state.layout}, bytes=$actualSize)"
