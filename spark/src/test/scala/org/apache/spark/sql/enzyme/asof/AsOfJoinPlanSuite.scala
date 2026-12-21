@@ -275,7 +275,8 @@ class AsOfJoinPlanSuite extends AsOfTestSupport with PredicateHelper {
       val after = org.apache.spark.sql.enzyme.EnzymeFeatures.explain(d.queryExecution.executedPlan)
       assert(after.contains("as-of relation: 100 entries of 100 right rows on 5 keys, values v2 records, " +
         "as-of value read from the record"), after)
-      assert(after.contains("directory: dense index, key long"), after)
+      // the directory (5 unique consecutive keys) is a relation of the broadcast feature: dense direct records
+      assert(after.contains("directory: dense direct index, key long"), after)
     }
     withSQLConf(ASOF -> "true", BROADCAST -> "false", TIES -> "last") {
       val d = q
