@@ -164,8 +164,10 @@ Captured: inner and left outer joins whose condition is equalities between the t
 integral, decimal, date, timestamp, binary or string keys without a collation) and predicates over one side;
 as-of values of an integral, decimal, date or timestamp type. A join without an equality key is captured only
 when its right side is broadcast. Everything else keeps Spark's plan: float and double keys or as-of values, a
-condition over both sides that is not an equality, null-safe keys, streaming queries, and SQL `ASOF JOIN` of
-Spark 4.3 (which has its own operator).
+condition over both sides that is not an equality, null-safe keys, streaming queries, SQL `ASOF JOIN` of
+Spark 4.3 (which has its own operator), and on Spark 3.5 a self join whose right side re-aliases the
+columns of a window or an aggregate it shares with the left side (`toDF(columns)`,
+`select(col(c).as(c))`; Spark 3.5's analyzer leaves both sides with the same attributes there).
 
 ## Raising the broadcast threshold
 

@@ -25,8 +25,9 @@ versions follow [early semantic versioning](https://www.scala-lang.org/blog/2021
   are those of the running Spark version, including its tolerance boundary; ties among right rows with the
   same key and as-of value are open as in Spark (`spark.enzyme.asof.ties=any`; `last` / `first` choose
   deterministically), and `nearest` at equal distance takes the row before. Inner and left outer joins with
-  equality keys and predicates over one side; float / double keys or as-of values, two-sided conditions and
-  Spark 4.3 SQL `ASOF JOIN` keep Spark's plan. EXPLAIN shows an `asof` block per join. All Spark rows (3.5 to 4.3).
+  equality keys and predicates over one side; float / double keys or as-of values, two-sided conditions,
+  Spark 4.3 SQL `ASOF JOIN` and, on Spark 3.5, self joins whose right side re-aliases the columns of a window or
+  aggregate it shares with the left side keep Spark's plan. EXPLAIN shows an `asof` block per join. All Spark rows (3.5 to 4.3).
 
 ### Changed
 - The serialized relation format is version 6 (dense direct relations). Driver and executors must run the same
