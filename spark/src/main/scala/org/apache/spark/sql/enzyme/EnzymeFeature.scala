@@ -7,6 +7,7 @@ package org.apache.spark.sql.enzyme
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.{SparkSession, SparkSessionExtensions}
+import org.apache.spark.sql.enzyme.asof.AsOfFeature
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.joins.BroadcastFeature
 
@@ -49,7 +50,7 @@ trait EnzymeFeature {
 
 /** The features of this build, in registration order. */
 object EnzymeFeatures {
-  lazy val all: Seq[EnzymeFeature] = Seq(BroadcastFeature)
+  lazy val all: Seq[EnzymeFeature] = Seq(BroadcastFeature, AsOfFeature)
 
   /**
    * The extended explain information of every feature, one block `<feature>:` each. Shared by every Spark

@@ -8,6 +8,7 @@ import org.apache.spark.SparkContext
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.plans.logical.AsOfJoin
 import org.apache.spark.sql.enzyme.EnzymeShims
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.exchange.BroadcastExchangeExec
@@ -101,6 +102,16 @@ private[joins] trait SparkShims {
 
   /** The session's columnar rules applied to `plan` as a root, as AQE does for a new stage. */
   def applyColumnarRules(session: SparkSession, plan: SparkPlan): SparkPlan
+
+  // ---- as-of joins (feature `asof`) ----
+
+  /**
+   * Whether a resolved `AsOfJoin` is the node `Dataset.joinAsOf` builds, the only one the `asof` feature
+   * captures. Up to Spark 4.2 every `AsOfJoin` is (7 fields). Spark 4.3 added SQL `ASOF JOIN` with its own
+   * operator: its nodes carry a match condition, `USING` columns or the flag that asks for that operator,
+   * and stay with Spark.
+   */
+  def isDataFrameAsOfJoin(join: AsOfJoin): Boolean
 }
 
 /**

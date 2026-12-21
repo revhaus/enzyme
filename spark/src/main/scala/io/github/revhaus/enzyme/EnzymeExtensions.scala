@@ -17,6 +17,8 @@ import org.apache.spark.sql.enzyme.EnzymeFeatures
  * switch, read per query. Features today:
  *  - `broadcast`: broadcast hash joins get a memory-compact hashed relation (one columnar rule;
  *    see `org.apache.spark.sql.execution.joins.ReplaceBroadcastModeRule`).
+ *  - `asof` (off by default): `Dataset.joinAsOf` runs as a broadcast as-of join or a shuffled sort-merge join
+ *    with a cursor (see `org.apache.spark.sql.enzyme.asof.CaptureAsOfJoin`).
  */
 class EnzymeExtensions extends (SparkSessionExtensions => Unit) {
   override def apply(extensions: SparkSessionExtensions): Unit = {

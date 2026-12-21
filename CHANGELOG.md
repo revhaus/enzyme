@@ -17,6 +17,16 @@ versions follow [early semantic versioning](https://www.scala-lang.org/blog/2021
   only the bitmap instead of the table, 32 times smaller, or nothing when the keys fill the range. A hit reads
   the record without the table load. EXPLAIN names the index `dense direct` or `dense direct + presence bitmap`,
   and says why a dense build that could have had direct records kept the table.
+- The `asof` enzyme (off by default, `spark.enzyme.asof.enabled`): as-of joins built with `Dataset.joinAsOf`
+  (PySpark `_joinAsOf`, pandas-on-Spark `merge_asof`, Spark Connect) run as a broadcast as-of join (right side
+  hinted `BROADCAST`, or within Spark's broadcast thresholds without a `SHUFFLE_MERGE` hint; sorted runs per
+  key in the compact value formats, a binary search per left row, no shuffle or sort of the left side) or a
+  shuffled sort-merge as-of join with a forward-only cursor, instead of Spark's correlated subquery. Answers
+  are those of the running Spark version, including its tolerance boundary; ties among right rows with the
+  same key and as-of value are open as in Spark (`spark.enzyme.asof.ties=any`; `last` / `first` choose
+  deterministically), and `nearest` at equal distance takes the row before. Inner and left outer joins with
+  equality keys and predicates over one side; float / double keys or as-of values, two-sided conditions and
+  Spark 4.3 SQL `ASOF JOIN` keep Spark's plan. EXPLAIN shows an `asof` block per join. All Spark rows (3.5 to 4.3).
 
 ### Changed
 - The serialized relation format is version 6 (dense direct relations). Driver and executors must run the same

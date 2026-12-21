@@ -54,8 +54,8 @@ Build the jar for your Spark and Scala version (sbt 1.11, JDK 17; `<version>` co
 ## Configuration
 
 All keys are Spark SQL confs (settable per session with `SET`; the public ones are listed by `SET -v`). Keys of a feature are
-`spark.enzyme.<feature>.*`. There is no global `spark.enzyme.enabled` yet: with one feature it would duplicate
-`spark.enzyme.broadcast.enabled`; it will be added with the second feature if a single switch is useful.
+`spark.enzyme.<feature>.*`. There is no global `spark.enzyme.enabled`: each feature has its own switch, `spark.enzyme.broadcast.enabled`
+(on by default) and `spark.enzyme.asof.enabled` (off by default).
 
 ### `broadcast`
 
@@ -82,3 +82,14 @@ All keys are Spark SQL confs (settable per session with `SET`; the public ones a
 | `spark.enzyme.broadcast.startupCheck` | `plan` | Self-check on first use: `plan` (plans a trivial join without and with AQE's stage rule, runs no job; one warning if the mode is not swapped) or `off`. The former `run` mode was removed; the value is rejected. See [OBSERVABILITY.md](OBSERVABILITY.md). |
 | `spark.enzyme.broadcast.dense.maxGrowth` | `0.0` | Internal: long keys below `dense.minDensity` still get the dense table when it is at most (1 + this) times the perfect-hash relation's estimated size; 0 = only the density rule. |
 | `spark.enzyme.broadcast.verify` | `false` | Internal, tests only: build Spark's built-in relation too and compare every key and row. |
+
+### `asof`
+
+As-of joins built with `Dataset.joinAsOf` (PySpark `DataFrame._joinAsOf`, pandas-on-Spark `merge_asof`, Spark
+Connect). Off by default; README "How `asof` works" lists what is captured.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `spark.enzyme.asof.enabled` | `false` | When true, supported as-of joins run as Enzyme's broadcast as-of join or shuffled sort-merge as-of join instead of Spark's correlated subquery. Read when the query is analyzed: a DataFrame keeps the plan it was analyzed with. |
+| `spark.enzyme.asof.broadcast.enabled` | `true` | Broadcast the right side when Spark's join selection would: a `BROADCAST` hint on it, or, without a `SHUFFLE_MERGE` hint (either side) or `NO_BROADCAST_HASH` hint (right side), a size of at most `spark.sql.autoBroadcastJoinThreshold` (Spark's estimate; under adaptive execution a finished stage's runtime size against `spark.sql.adaptive.autoBroadcastJoinThreshold`, falling back to `spark.sql.autoBroadcastJoinThreshold`); and the as-of type is integral, date, timestamp, timestamp_ntz or decimal with up to 18 digits. `false`: every captured join is shuffled (and joins without an equality key keep Spark's plan). |
+| `spark.enzyme.asof.ties` | `any` | Several right rows with the same key and as-of value: `any` returns one of them, as Spark does (no extra sort; which one may change between runs). `last` / `first`: the last / first of them in the ascending order of the other right columns the query reads (sortable types only), so the answer does not depend on scan or shuffle order. The winner depends on which right columns the query reads: a query that reads other columns of the right side may get another row of the tie. |
