@@ -6,6 +6,7 @@ package io.github.revhaus.enzyme.core;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -304,12 +305,28 @@ public class BuildRewriteTest {
             records.add(new Rec(k, null, bytes(random, rowBytes >= 0 ? rowBytes : 8 * random.nextInt(4))));
           }
           String clue = "dense rowBytes=" + rowBytes + " dup=" + dup + " shift=" + shift;
-          CompactIndex index = buildAndCheck(clue, true, records, options(shift));
-          assertTrue(clue, index.longIndex().isDense());
+          // the dense table (direct records are checked below)
+          CompactIndexBuilder.Options o = options(shift);
+          o.denseDirect = false;
+          CompactIndex index = buildAndCheck(clue, true, records, o);
+          assertTrue(clue, index.longIndex().isDense() && !index.longIndex().isDirect());
           assertEquals(clue, dup == 1 ? 0 : 1, index.layout().longHeadWords);
           if (rowBytes == 16 && dup == 1) {
             // nothing but the rows and the header word
             assertEquals(clue, 1 + 2 * 6000, index.arena().usedWords());
+          }
+          // direct records (forced: these keys arrive scattered, so at 2^5-word chunks the default keeps the
+          // table for the build peak): unique keys of one row size (the range is full: no presence bitmap)
+          CompactIndexBuilder.Options forced = options(shift);
+          forced.forceDenseDirect = true;
+          index = buildAndCheck(clue, true, records, forced);
+          assertTrue(clue, index.longIndex().isDense());
+          assertEquals(clue, dup == 1 && rowBytes > 0, index.longIndex().isDirect());
+          if (rowBytes == 16 && dup == 1) {
+            // the rows at their slots, the header word and the first word of every other chunk
+            long chunks = LongIndex.directChunks(6000, 2, shift);
+            assertEquals(clue, 2 * 6000 + chunks, index.arena().usedWords());
+            assertFalse(clue, index.longIndex().hasPresence());
           }
         }
       }

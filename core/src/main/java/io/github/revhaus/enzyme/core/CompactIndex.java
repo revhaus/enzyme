@@ -108,7 +108,12 @@ public final class CompactIndex {
       if (done == header.numKeys) {
         return false;
       }
-      if (header.keyMode == FormatHeader.KEY_LONG_DENSE) {
+      if (header.direct) {
+        do {
+          slot++;
+        } while (!longIndex.holds(slot));
+        position = longIndex.directPosition(slot);
+      } else if (header.keyMode == FormatHeader.KEY_LONG_DENSE) {
         int[] table = longIndex.denseTable();
         do {
           slot++;
@@ -133,13 +138,28 @@ public final class CompactIndex {
     }
   }
 
-  // ---- serialization: header, arena chunk by chunk, then the dense table or the pilots.
-  // MPHF entries are not written; they are rebuilt by one sequential pass over the arena.
+  // ---- serialization: header, arena chunk by chunk, then the dense table, the presence bitmap (dense direct; none
+  // when every slot holds a key) or the pilots. MPHF entries are not written; they are rebuilt by one sequential
+  // pass over the arena.
 
   public void writeTo(DataOutput out) throws IOException {
     header.writeTo(out);
     arena.writeTo(out);
-    if (header.keyMode == FormatHeader.KEY_LONG_DENSE) {
+    if (header.direct) {
+      if (header.presence) {
+        long[] bits = longIndex.presence();
+        out.writeInt(bits.length);
+        byte[] buffer = new byte[1 << 16];
+        long done = 0;
+        long total = 8L * bits.length;
+        while (done < total) {
+          int step = (int) Math.min(buffer.length, total - done);
+          Mem.copy(bits, Mem.LONG_ARRAY_OFFSET + done, buffer, Mem.BYTE_ARRAY_OFFSET, step);
+          out.write(buffer, 0, step);
+          done += step;
+        }
+      }
+    } else if (header.keyMode == FormatHeader.KEY_LONG_DENSE) {
       int[] table = longIndex.denseTable();
       out.writeInt(table.length);
       byte[] buffer = new byte[1 << 16];
@@ -162,6 +182,9 @@ public final class CompactIndex {
     }
     FormatHeader header = FormatHeader.readFrom(in);
     Arena arena = Arena.readFrom(in);
+    if (header.direct) {
+      return readDirect(in, header, arena);
+    }
     if (header.keyMode == FormatHeader.KEY_LONG_DENSE) {
       int length = in.readInt();
       long range = header.denseMax - header.denseMin;
@@ -183,6 +206,57 @@ public final class CompactIndex {
           null);
     }
     Mphf mphf = Mphf.readFrom(in);
+    return readMphf(header, arena, mphf);
+  }
+
+  /**
+   * Dense direct: the arena must have exactly the chunks the layout gives the range (a record outside its chunk
+   * would be read from another one), and the presence bitmap exactly the keys of the header.
+   */
+  private static CompactIndex readDirect(DataInput in, FormatHeader header, Arena arena) throws IOException {
+    long slots = header.denseMax - header.denseMin + 1;
+    int words = header.valueMode == FormatHeader.VALUE_NONE ? 0 : header.fixedRowWords;
+    int shift = arena.shift();
+    if (LongIndex.directSlotShift(words, shift) < 0
+        || arena.chunks().length != LongIndex.directChunks(slots, words, shift)) {
+      throw new IOException("corrupt dense direct arena: " + arena.chunks().length + " chunks of 2^" + shift
+          + " words for " + slots + " records of " + words + " words");
+    }
+    for (int c = 0; c < arena.chunks().length; c++) {
+      if (arena.chunks()[c].length != LongIndex.directChunkWords(c, slots, words, shift)) {
+        throw new IOException("corrupt dense direct arena chunk " + c + " of " + arena.chunks()[c].length + " words");
+      }
+    }
+    long[] bits = null;
+    if (header.presence) {
+      int length = in.readInt();
+      if (length != (slots + 63) >>> 6) {
+        throw new IOException("corrupt presence bitmap length " + length + " for " + slots + " slots");
+      }
+      bits = Alloc.longs(length, Alloc.PRESENCE_BITMAP);
+      byte[] buffer = new byte[1 << 16];
+      long done = 0;
+      long total = 8L * length;
+      while (done < total) {
+        int step = (int) Math.min(buffer.length, total - done);
+        in.readFully(buffer, 0, step);
+        Mem.copy(buffer, Mem.BYTE_ARRAY_OFFSET, bits, Mem.LONG_ARRAY_OFFSET + done, step);
+        done += step;
+      }
+      long count = 0;
+      for (long word : bits) {
+        count += Long.bitCount(word);
+      }
+      int tail = (int) (slots & 63);
+      if (count != header.numKeys || (tail != 0 && (bits[length - 1] >>> tail) != 0)) {
+        throw new IOException("corrupt presence bitmap: " + count + " keys where the header has " + header.numKeys);
+      }
+    }
+    return new CompactIndex(header, arena,
+        LongIndex.direct(header.denseMin, header.denseMax, bits, words, shift), null);
+  }
+
+  private static CompactIndex readMphf(FormatHeader header, Arena arena, Mphf mphf) {
     long[] entries = EntryTable.allocate(mphf.numSlots());
     boolean longKeys = header.keyMode == FormatHeader.KEY_LONG_MPHF;
     CompactIndex index = new CompactIndex(header, arena,

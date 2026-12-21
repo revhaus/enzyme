@@ -16,8 +16,13 @@ public final class FormatHeader {
    * 3: encoded rows ({@link #VALUE_ENCODED}); the relation header in front of this one carries their format.
    * 4: the stride of a dense table ({@link #denseStride}).
    * 5: the rows of a VALUE_VAR group lie in one arena chunk (see {@link Arena}); the bytes are as in 4.
+   * 6: dense direct relations ({@link #direct}) and the presence bitmap ({@link #presence}): a flags byte after
+   * the stride.
    */
-  public static final int VERSION = 5;
+  public static final int VERSION = 6;
+
+  private static final int FLAG_DIRECT = 1;
+  private static final int FLAG_PRESENCE = 2;
 
   public static final int KEY_LONG_DENSE = 0;
   public static final int KEY_LONG_MPHF = 1;
@@ -58,6 +63,17 @@ public final class FormatHeader {
    * first row of the group; null = the key is stored in front of the group.
    */
   public final RowKey rowKey;
+  /**
+   * KEY_LONG_DENSE, stride 1, unique keys only: no dense table. The record of key k lies at a position computed
+   * from its slot {@code k - denseMin} ({@link LongIndex#directPosition}); a relation without stored values
+   * keeps no arena besides its header word. The empty slots of the range are zero words.
+   */
+  public final boolean direct;
+  /**
+   * {@link #direct} only: a presence bitmap (one bit per slot) says which slots hold a key. Absent when every
+   * slot of [denseMin, denseMax] holds one.
+   */
+  public final boolean presence;
 
   public FormatHeader(int keyMode, int valueMode, boolean unique, int fixedRowWords, int fixedKeyBytes,
       long numKeys, long numRows, long seed, long denseMin, long denseMax) {
@@ -73,6 +89,21 @@ public final class FormatHeader {
 
   public FormatHeader(int keyMode, int valueMode, boolean unique, int fixedRowWords, int fixedKeyBytes,
       long numKeys, long numRows, long seed, long denseMin, long denseMax, long denseStride, RowKey rowKey) {
+    this(keyMode, valueMode, unique, fixedRowWords, fixedKeyBytes, numKeys, numRows, seed, denseMin, denseMax,
+        denseStride, rowKey, false, false);
+  }
+
+  public FormatHeader(int keyMode, int valueMode, boolean unique, int fixedRowWords, int fixedKeyBytes,
+      long numKeys, long numRows, long seed, long denseMin, long denseMax, long denseStride, RowKey rowKey,
+      boolean direct, boolean presence) {
+    if (!directValid(keyMode, valueMode, unique, fixedRowWords, numKeys, denseMin, denseMax, denseStride, direct,
+        presence)) {
+      throw new IllegalArgumentException("dense direct layout: keyMode " + keyMode + " valueMode " + valueMode
+          + " unique " + unique + " rowWords " + fixedRowWords + " keys " + numKeys + " range [" + denseMin + ", "
+          + denseMax + "] stride " + denseStride + " presence " + presence);
+    }
+    this.direct = direct;
+    this.presence = presence;
     if (rowKey != null && (keyMode != KEY_LONG_MPHF || valueMode == VALUE_NONE)) {
       throw new IllegalArgumentException("a row key needs perfect-hash long keys and stored rows");
     }
@@ -107,6 +138,7 @@ public final class FormatHeader {
     out.writeLong(denseMin);
     out.writeLong(denseMax);
     out.writeLong(denseStride);
+    out.writeByte((direct ? FLAG_DIRECT : 0) | (presence ? FLAG_PRESENCE : 0));
     if (rowKey == null) {
       out.writeByte(0);
     } else {
@@ -135,15 +167,40 @@ public final class FormatHeader {
     long denseMin = in.readLong();
     long denseMax = in.readLong();
     long denseStride = in.readLong();
+    int flags = in.readByte();
+    boolean direct = (flags & FLAG_DIRECT) != 0;
+    boolean presence = (flags & FLAG_PRESENCE) != 0;
     int rowKeyParts = in.readByte();
     if (keyMode < KEY_LONG_DENSE || keyMode > KEY_BYTES || valueMode < VALUE_NONE || valueMode > VALUE_ENCODED
         || fixedRowWords < 0 || numKeys < 0 || numRows < numKeys
         || denseStride < 1 || (denseStride != 1 && keyMode != KEY_LONG_DENSE)
-        || (rowKeyParts != 0 && (keyMode != KEY_LONG_MPHF || valueMode == VALUE_NONE))) {
+        || (rowKeyParts != 0 && (keyMode != KEY_LONG_MPHF || valueMode == VALUE_NONE))
+        || (flags & ~(FLAG_DIRECT | FLAG_PRESENCE)) != 0
+        || !directValid(keyMode, valueMode, unique, fixedRowWords, numKeys, denseMin, denseMax, denseStride, direct,
+            presence)) {
       throw new IOException("corrupt compact relation header");
     }
     RowKey rowKey = rowKeyParts == 0 ? null : RowKey.readFrom(in, rowKeyParts);
     return new FormatHeader(keyMode, valueMode, unique, fixedRowWords, fixedKeyBytes, numKeys, numRows, seed,
-        denseMin, denseMax, denseStride, rowKey);
+        denseMin, denseMax, denseStride, rowKey, direct, presence);
+  }
+
+  /**
+   * The constraints of a dense direct layout: dense, stride 1, unique, a non-empty range that fits the dense
+   * limit, records of one non-zero size (or no values), and a presence bitmap exactly when the keys do not fill
+   * the range.
+   */
+  private static boolean directValid(int keyMode, int valueMode, boolean unique, int fixedRowWords, long numKeys,
+      long denseMin, long denseMax, long denseStride, boolean direct, boolean presence) {
+    if (!direct) {
+      return !presence;
+    }
+    long range = denseMax - denseMin;
+    // denseMin <= denseMax first: a reversed range can wrap to a small positive difference
+    return keyMode == KEY_LONG_DENSE && denseStride == 1 && unique && numKeys > 0 && denseMin <= denseMax
+        && range >= 0 && range < LongIndex.MAX_DENSE_SLOTS && numKeys <= range + 1
+        && (valueMode == VALUE_NONE ? fixedRowWords == 0
+            : (valueMode == VALUE_FIXED || valueMode == VALUE_ENCODED) && fixedRowWords > 0)
+        && presence == (numKeys < range + 1);
   }
 }

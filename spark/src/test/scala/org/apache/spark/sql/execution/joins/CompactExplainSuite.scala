@@ -103,15 +103,32 @@ class CompactExplainSuite extends CompactSessionTestBase {
       val dense = spark.range(0, 10000).toDF("k").join(broadcast(spark.range(0, 3000).toDF("k")), "k")
       dense.collect()
       val text = explainOf(dense)
-      assert(text.contains("dense index") && text.contains("values rebuilt from the key"), text)
+      // key-only, every value of the range a key: no table, no bitmap
+      assert(text.contains("dense direct index") && text.contains("values rebuilt from the key"), text)
 
       val probe = spark.range(0, 100).selectExpr("date_add(DATE'2020-01-01', cast(id AS int)) AS d")
       val build = spark.range(0, 50).selectExpr("date_add(DATE'2020-01-01', cast(id AS int)) AS d", "id AS v")
       val dates = probe.join(broadcast(build), "d")
       assert(explainOf(dates).contains("key: date indexed as a long"), explainOf(dates))
       dates.collect()
-      assert(explainOf(dates).contains("CompactBytesHashedRelation, dense index, key date as long"),
+      assert(explainOf(dates).contains("CompactBytesHashedRelation, dense direct index, key date as long"),
         explainOf(dates))
+      // half of a range with 8-byte records: the dense table, and why not direct records
+      val half = spark.range(0, 10000).toDF("k").join(broadcast(
+        spark.range(0, 3000).selectExpr("id * 2 + CAST(id % 3 = 0 AS INT) AS k", "id AS v")), "k")
+      half.collect()
+      assert(explainOf(half).contains("dense (direct records not used: "), explainOf(half))
+      // 90% of a range: direct records and a presence bitmap
+      val most = spark.range(0, 10000).toDF("k").join(broadcast(
+        spark.range(0, 3000).where("id % 10 != 3").selectExpr("id AS k", "id AS v")), "k")
+      most.collect()
+      assert(explainOf(most).contains("dense direct + presence bitmap index, key long, values v2 records"),
+        explainOf(most))
+      withSQLConf("spark.enzyme.broadcast.dense.direct.enabled" -> "false") {
+        val off = spark.range(0, 10000).toDF("k").join(broadcast(spark.range(0, 3000).toDF("k")), "k")
+        off.collect()
+        assert(explainOf(off).contains("dense index"), explainOf(off))
+      }
     }
     withSQLConf(AQE -> "false", "spark.enzyme.broadcast.planning.builtinSize" -> "true") {
       val df = longJoin()

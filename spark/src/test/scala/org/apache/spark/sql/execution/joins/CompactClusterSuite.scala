@@ -36,6 +36,9 @@ abstract class CompactClusterSuiteBase(serializerConf: Map[String, String]) exte
     // to need several broadcast pieces)
     spark.range(0, 120000).selectExpr("id * 3 + CAST(id % 7 = 0 AS INT) AS k", "concat('s', id) AS ks", "concat('name-', id) AS name",
       "id % 100 AS grp").createOrReplaceTempView("dim")
+    // 90% of a range: dense direct records (v2) with a presence bitmap; key-only: the bitmap alone
+    spark.range(0, 400000).where("id % 10 != 3").selectExpr("id AS k", "id % 100 AS grp", "id * 7 AS v")
+      .createOrReplaceTempView("dim_direct")
     // keys exactly 3 apart: a strided dense table
     spark.range(0, 120000).selectExpr("id * 3 + 1 AS k", "concat('name-', id) AS name")
       .createOrReplaceTempView("dim_strided")
@@ -58,21 +61,33 @@ abstract class CompactClusterSuiteBase(serializerConf: Map[String, String]) exte
   for (aqe <- Seq(true, false)) {
     test(s"joins through TorrentBroadcast on two executors, AQE=$aqe") {
       withSQLConf(AQE -> aqe.toString) {
+        val noDirect = Map("spark.enzyme.broadcast.dense.direct.enabled" -> "false")
+        // (name, query, relation class, distinct keys, settings, at least 10 broadcast pieces)
         val cases = Seq(
           ("long key", "SELECT /*+ BROADCAST(d) */ f.id, d.name FROM fact f JOIN dim d ON f.k = d.k",
-            classOf[CompactLongHashedRelation], 120000L),
+            classOf[CompactLongHashedRelation], 120000L, Map.empty[String, String], true),
           ("string key", "SELECT /*+ BROADCAST(d) */ f.id, d.name, d.grp FROM fact f JOIN dim d ON f.ks = d.ks",
-            classOf[CompactBytesHashedRelation], 120000L),
+            classOf[CompactBytesHashedRelation], 120000L, Map.empty[String, String], true),
+          // the dense table (without it the key-only relation is a presence bitmap, a single piece)
           ("key-only semi", "SELECT /*+ BROADCAST(d) */ f.id FROM fact f LEFT SEMI JOIN dim d ON f.k = d.k",
-            classOf[CompactLongHashedRelation], 120000L),
+            classOf[CompactLongHashedRelation], 120000L, noDirect, true),
+          ("key-only semi, presence bitmap",
+            "SELECT /*+ BROADCAST(d) */ f.id FROM fact f LEFT SEMI JOIN dim d ON f.k = d.k",
+            classOf[CompactLongHashedRelation], 120000L, Map.empty[String, String], false),
           ("NOT IN", "SELECT f.id FROM fact f WHERE f.k NOT IN (SELECT k FROM dim WHERE grp < 50)",
-            classOf[CompactLongHashedRelation], 60000L),
+            classOf[CompactLongHashedRelation], 60000L, noDirect, true),
+          ("NOT IN, presence bitmap",
+            "SELECT f.id FROM fact f WHERE f.k NOT IN (SELECT k FROM dim_direct WHERE grp < 95)",
+            classOf[CompactLongHashedRelation], 340000L, Map.empty[String, String], false),
           // v2 values (fixed-width value columns): the executors decode the records with generated code
           ("v2 long key", "SELECT /*+ BROADCAST(d) */ f.id, d.grp FROM fact f JOIN dim d ON f.k = d.k",
-            classOf[CompactLongHashedRelation], 120000L),
+            classOf[CompactLongHashedRelation], 120000L, Map.empty[String, String], true),
+          ("v2 long key, dense direct",
+            "SELECT /*+ BROADCAST(d) */ f.id, d.grp, d.v FROM fact f JOIN dim_direct d ON f.k = d.k",
+            classOf[CompactLongHashedRelation], 360000L, Map.empty[String, String], true),
           ("v2 string key", "SELECT /*+ BROADCAST(d) */ f.id, d.grp FROM fact f JOIN dim d ON f.ks = d.ks",
-            classOf[CompactBytesHashedRelation], 120000L))
-        for ((name, sql, cls, keys) <- cases) {
+            classOf[CompactBytesHashedRelation], 120000L, Map.empty[String, String], true))
+        for ((name, sql, cls, keys, conf, pieces) <- cases) withSQLConf(conf.toSeq: _*) {
           val (df, rows) = checkOnOff(spark.sql(sql))
           assert(rows.nonEmpty, name)
           val exchange = exchanges(df).head
@@ -83,6 +98,11 @@ abstract class CompactClusterSuiteBase(serializerConf: Map[String, String]) exte
             case _ => false
           }
           assert(encoded == name.startsWith("v2"), name)
+          val direct = exchange.executeBroadcast[HashedRelation]().value match {
+            case l: CompactLongHashedRelation => l.relationState.index.longIndex().isDirect
+            case _ => false
+          }
+          assert(direct == (name.contains("presence bitmap") || name.contains("dense direct")), name)
           val seen = onExecutors(exchange)
           assert(seen.forall(_._1 == cls.getSimpleName), s"$name: ${seen.map(_._1).distinct}")
           assert(seen.forall(_._3 == keys), s"$name: ${seen.map(_._3).distinct}")
@@ -92,7 +112,7 @@ abstract class CompactClusterSuiteBase(serializerConf: Map[String, String]) exte
           val driverSize = exchange.metrics("dataSize").value
           assert(seen.forall(_._2 == driverSize), s"$name: ${seen.map(_._2).distinct} vs $driverSize")
           // the relation really went through several broadcast pieces
-          assert(driverSize > 10 * 64 * 1024, s"$name: only $driverSize bytes")
+          if (pieces) assert(driverSize > 10 * 64 * 1024, s"$name: only $driverSize bytes")
         }
       }
     }

@@ -53,6 +53,15 @@ public final class CompactIndexBuilder {
      * applied to the slots instead of the range.
      */
     public boolean allowStrided = true;
+    /**
+     * Dense builds with unique keys (stride 1): no dense table. Records of one size are stored at a position
+     * computed from the key ({@code (key - min) * width}, see {@link LongIndex#directPosition}) when that is not
+     * larger than the dense table with its arena; a build without stored values keeps a presence bitmap (one bit
+     * per slot) instead of the table, or nothing when the keys fill the range.
+     */
+    public boolean denseDirect = true;
+    /** Tests and benchmarks: dense direct records whenever the layout allows them, whatever their size. */
+    public boolean forceDenseDirect = false;
     /** The dense rule: dense when more than this share of the key range is used. */
     public double denseMinDensity = LongIndex.DEFAULT_MIN_DENSITY;
     /**
@@ -138,6 +147,8 @@ public final class CompactIndexBuilder {
   private boolean sorted;
   /** Seeds tried by the last build (1 = no reseed); for tests and logs. */
   private int seedsUsed;
+  /** Why a dense build that could have had direct records kept the dense table, or null. */
+  private String denseDirectNote;
 
   // ---- the arena in arrival order. A unit is
   //   long keys : [key, when rawKey] [row length, when rawVar] row
@@ -189,6 +200,14 @@ public final class CompactIndexBuilder {
 
   public int seedsUsed() {
     return seedsUsed;
+  }
+
+  /**
+   * After {@link #build}: why a dense build with unique keys and records of one size kept the dense table
+   * instead of direct records (for EXPLAIN), or null when it did not (direct records, or not applicable).
+   */
+  public String denseDirectNote() {
+    return denseDirectNote;
   }
 
   /** Long keys without stored values: the keys in an unspecified order (for a fallback). */
@@ -775,6 +794,14 @@ public final class CompactIndexBuilder {
         long stride = distinct == 0 ? 1 : denseStride;
         FormatHeader header = new FormatHeader(FormatHeader.KEY_LONG_DENSE, valueMode, unique, fixedRowWords,
             -1, distinct, options.dedupe ? distinct : count, seed(), min, max, stride, null);
+        if (distinct == count && distinct > 0 && stride == 1 && fixedRowWords > 0
+            && (valueMode == FormatHeader.VALUE_FIXED || valueMode == FormatHeader.VALUE_ENCODED)
+            && (options.denseDirect || options.forceDenseDirect)) {
+          CompactIndex direct = buildDirect(encode, valueMode, fixedRowWords, count, lastSlot + 1);
+          if (direct != null) {
+            return direct;
+          }
+        }
         int[] table = Alloc.ints(distinct == 0 ? 0 : (int) (lastSlot + 1), Alloc.DENSE_TABLE);
         Arena arena;
         if (distinct == count && !rawKey && encode == null) {
@@ -869,6 +896,133 @@ public final class CompactIndexBuilder {
     raw = null;
     LongIndex index = LongIndex.mphf(seed(), mphf, entries, arena, new ArenaLayout(header));
     return new CompactIndex(header, arena, index, null);
+  }
+
+  /**
+   * Dense direct records: unique keys, stride 1, records of {@code words} words. The arena holds one record per
+   * slot of [min, max] ({@link LongIndex#directPosition}), zero words in the holes, which a presence bitmap
+   * tells from the keys. Used when the arena and the bitmap take at most the bytes of the dense table with its
+   * arena (per build: {@code density >= 1 - 3.875 / recordBytes} in the limit), or always with
+   * {@link Options#forceDenseDirect}; null = keep the dense table ({@link #denseDirectNote} says why).
+   * One pass over the arrival-order arena; its chunks are released behind the pass.
+   */
+  private CompactIndex buildDirect(RowTransform encode, int valueMode, int words, int count, long slots)
+      throws BuildFallbackException {
+    int slotShift = LongIndex.directSlotShift(words, shift);
+    if (slotShift < 0) {
+      denseDirectNote = "a record of " + (8L * words) + " bytes does not fit into an arena chunk";
+      return null;
+    }
+    long chunks = LongIndex.directChunks(slots, words, shift);
+    long lastPosition = LongIndex.directPosition(slots - 1, words, shift, slotShift) + words;
+    if (lastPosition > Math.min(options.maxArenaWords, (1L << 32) - 1)) {
+      denseDirectNote = "direct records would exceed the arena's address space";
+      return null;
+    }
+    boolean presence = count < slots;
+    long bitmapWords = presence ? (slots + 63) >>> 6 : 0;
+    // heap bytes as Arena.sizeInBytes and LongIndex.sizeInBytes count them: a reference and an array header per
+    // chunk; the dense table's arena holds the header word and the records, a record never crossing a chunk end
+    long directBytes = 16 + 8 * (slots * words) + 32 * chunks + 16 + (presence ? 16 + 8 * bitmapWords : 0);
+    long usableWords = Arena.usableWords(shift);
+    long inFirst = (usableWords - 1) / words;
+    long tableChunks = 1 + (count <= inFirst ? 0 : (count - inFirst + usableWords / words - 1) / (usableWords / words));
+    long tableBytes = 16 + 8 * (1 + (long) count * words) + 24 * tableChunks + 16 + 4 * slots;
+    if (!options.forceDenseDirect && directBytes > tableBytes) {
+      denseDirectNote = String.format(java.util.Locale.ROOT,
+          "direct records not used: %.2fx the dense table's size at density %.2f", (double) directBytes / tableBytes,
+          (double) count / slots);
+      return null;
+    }
+    if (!options.forceDenseDirect) {
+      // The table build peaks near the arrival-order arena + the table: it keeps that arena as it is
+      // (rows that hold their key), or rewrites it in arrival order, releasing it behind the pass. The direct pass holds the
+      // arrival-order arena until it has passed a chunk and the direct chunks from the first record that lands
+      // in them: with keys arriving in key order the two stay near one arena, with scattered keys the peak nears
+      // both arenas. Simulated from the arrival order, nothing allocated.
+      long peak = directPeakWords(words, slotShift, count, slots);
+      long tablePeak = raw.usedWords() + (4 * slots + 7) / 8;
+      // allowance: the chunk granularity of both arenas (one chunk each) that key-ordered input pays
+      if (peak > tablePeak + 2L * Arena.usableWords(shift)) {
+        denseDirectNote = String.format(java.util.Locale.ROOT,
+            "direct records not used: the build would peak at %.2fx the dense table's build (scattered key order)",
+            (double) peak / tablePeak);
+        return null;
+      }
+    }
+    denseDirectNote = null;
+    // chunks are allocated when the first record lands in them, so that a build side arriving in key order
+    // (a dimension scanned in key order) frees the arrival-order arena about as fast as the direct one grows
+    long[][] arenaChunks = new long[(int) chunks][];
+    long[] present = presence ? Alloc.longs((int) bitmapWords, Alloc.PRESENCE_BITMAP) : null;
+    RowTransform resolved = encode == null ? null : encode.resolve();
+    long min = minKey;
+    Walk walk = new Walk();
+    int released = 0;
+    for (int i = 0; i < count; i++) {
+      long from = walk.next();
+      long slot = keys[i] - min;
+      long position = LongIndex.directPosition(slot, words, shift, slotShift);
+      int c = (int) (position >>> shift);
+      long[] chunk = arenaChunks[c];
+      if (chunk == null) {
+        chunk = arenaChunks[c] = Alloc.longs((int) LongIndex.directChunkWords(c, slots, words, shift),
+            Alloc.ARENA_CHUNK);
+      }
+      int index = (int) (position & mask);
+      if (resolved != null) {
+        resolved.apply(uChunk, uRow, chunk, index);
+      } else {
+        System.arraycopy(uChunk, uRow, chunk, index, words);
+      }
+      if (present != null) {
+        present[(int) (slot >>> 6)] |= 1L << slot;
+      }
+      released = release(released, from);
+    }
+    // chunks of holes only
+    for (int c = 0; c < chunks; c++) {
+      if (arenaChunks[c] == null) {
+        arenaChunks[c] = Alloc.longs((int) LongIndex.directChunkWords(c, slots, words, shift), Alloc.ARENA_CHUNK);
+      }
+    }
+    arenaChunks[0][0] = Arena.HEADER_WORD;
+    trace("direct");
+    FormatHeader header = new FormatHeader(FormatHeader.KEY_LONG_DENSE, valueMode, true, words, -1, count, count,
+        seed(), min, maxKey, 1, null, true, presence);
+    raw = null;
+    return new CompactIndex(header, new Arena(arenaChunks, shift),
+        LongIndex.direct(min, maxKey, present, words, shift), null);
+  }
+
+  /**
+   * The largest number of words the direct pass holds at once (arrival-order chunks not yet released + direct
+   * chunks allocated so far), replaying {@link #buildDirect}'s order of allocation and release on positions only.
+   */
+  private long directPeakWords(int words, int slotShift, int count, long slots) {
+    int rawChunks = raw.numChunks;
+    long[] releasedBefore = new long[rawChunks + 1];
+    for (int c = 0; c < rawChunks; c++) {
+      releasedBefore[c + 1] = releasedBefore[c] + raw.used[c];
+    }
+    long rawWords = releasedBefore[rawChunks];
+    boolean[] allocated = new boolean[(int) LongIndex.directChunks(slots, words, shift)];
+    long allocatedWords = 0;
+    long peak = rawWords;
+    int released = 0;
+    long min = minKey;
+    Walk walk = new Walk();
+    for (int i = 0; i < count; i++) {
+      long from = walk.nextPosition();
+      int c = (int) ((keys[i] - min) >>> slotShift);
+      if (!allocated[c]) {
+        allocated[c] = true;
+        allocatedWords += LongIndex.directChunkWords(c, slots, words, shift);
+        peak = Math.max(peak, rawWords - releasedBefore[released] + allocatedWords);
+      }
+      released = Math.max(released, (int) (from >>> shift));
+    }
+    return peak;
   }
 
   // ---------------------------------------------------------------- bytes keys
@@ -1248,6 +1402,30 @@ public final class CompactIndexBuilder {
         FormatHeader.VALUE_NONE, unique, 0, -1, distinct, options.dedupe ? distinct : n, seed(),
         dense ? min : 0, dense ? max : -1, stride, null);
 
+    long directSlots = lastSlot + 1;
+    boolean bitmapSmaller = distinct == directSlots
+        // LongIndex.sizeInBytes: the bitmap array against the table array; only tiny ranges lose
+        || 16 + 8 * ((directSlots + 63) >>> 6) <= 4 * directSlots;
+    if (dense && unique && distinct > 0 && stride == 1
+        && ((options.denseDirect && bitmapSmaller) || options.forceDenseDirect)) {
+      // a presence bitmap (1 bit per slot) instead of the table (32 bits per slot); nothing when the keys fill
+      // the range
+      long slots = directSlots;
+      boolean presence = distinct < slots;
+      long[] present = presence ? Alloc.longs((int) ((slots + 63) >>> 6), Alloc.PRESENCE_BITMAP) : null;
+      if (present != null) {
+        for (int i = 0; i < n; i++) {
+          long slot = keys[i] - minKey;
+          present[(int) (slot >>> 6)] |= 1L << slot;
+        }
+      }
+      long[] chunk = Alloc.longs(1, Alloc.ARENA_CHUNK);
+      chunk[0] = Arena.HEADER_WORD;
+      FormatHeader direct = new FormatHeader(FormatHeader.KEY_LONG_DENSE, FormatHeader.VALUE_NONE, true, 0, -1,
+          distinct, options.dedupe ? distinct : n, seed(), min, max, 1, null, true, presence);
+      return new CompactIndex(direct, new Arena(new long[][] {chunk}, options.chunkShift),
+          LongIndex.direct(min, max, present, 0, options.chunkShift), null);
+    }
     Arena.Placer placer = new Arena.Placer(options.chunkShift, options.maxArenaWords);
     layoutKeysOnly(header, placer, null, null, null, null);
     Arena arena = placer.allocate();

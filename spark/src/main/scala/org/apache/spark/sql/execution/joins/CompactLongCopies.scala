@@ -16,7 +16,8 @@ import io.github.revhaus.enzyme.core.{FormatHeader, LongIndex, RowKey}
  * The read-only copies of [[CompactLongHashedRelation]] that tasks probe: one final class per layout.
  * The layout is a property of the relation, so it is tested once, in [[of]], and not on every probe:
  *
- *  - index: dense table (a strided dense table gets the generic class) | perfect hash with the key stored in front of the group | perfect hash with the key
+ *  - index: dense table (a strided dense table gets the generic class) | dense direct (no table: records at their
+ *    slot, presence bitmap) | perfect hash with the key stored in front of the group | perfect hash with the key
  *    read back from the row (one 64-bit column, or packed / narrower columns);
  *  - value: fixed-size rows | rows with a length word | row rebuilt from the key | shared dummy row.
  *
@@ -39,6 +40,10 @@ private[joins] object CompactLongCopies {
     classOf[DenseKeyOnly],
     classOf[DenseNoValues],
     classOf[DenseEncodedRows],
+    classOf[DirectFixedRows],
+    classOf[DirectEncodedRows],
+    classOf[DirectKeyOnly],
+    classOf[DirectNoValues],
     classOf[StoredKeyEncodedRows],
     classOf[StoredKeyFixedRows],
     classOf[StoredKeyVarRows],
@@ -54,6 +59,16 @@ private[joins] object CompactLongCopies {
     val dense = index.longIndex().isDense
     val variable = index.layout().valueMode == FormatHeader.VALUE_VAR
     val rowKey = index.layout().rowKey
+    if (dense && index.longIndex().isDirect) {
+      // dense direct: unique keys, records of one size (no rows with a length word) or no stored values
+      return state.layout match {
+        case ValueLayout.Rows if !variable => new DirectFixedRows(state)
+        case _: ValueLayout.EncodedRows => new DirectEncodedRows(state)
+        case _: ValueLayout.KeyOnlyLong => new DirectKeyOnly(state)
+        case ValueLayout.NoValues => new DirectNoValues(state)
+        case other => throw new IllegalStateException(s"value layout $other in a dense direct relation")
+      }
+    }
     if (dense && index.longIndex().isStrided) {
       // a strided dense table: the generic code, which picks the strided
       // lookup; the specialised dense copies keep the plain lookup without a test of the stride
@@ -272,6 +287,73 @@ private[joins] object CompactLongCopies {
         records.v2Iterator.reset(c, i + head, count(chunks(c), i), key, null, 0L)
       }
     }
+  }
+
+  // ---------------------------------------------------------------- dense direct: no table
+
+  /**
+   * Dense direct records: the position comes from the slot (and the presence bitmap when the range has holes),
+   * one record per key; no table is read.
+   */
+  final class DirectFixedRows(state: CompactRelationState) extends Copy(state) {
+    override def getValue(key: Long): InternalRow = {
+      val p = longIndex.directCandidate(key)
+      if (p == 0L) {
+        null
+      } else {
+        row.pointTo(chunks((p >>> shift).toInt), Base + ((p & mask) << 3), fixedBytes)
+        row
+      }
+    }
+
+    override def get(key: Long): Iterator[InternalRow] = {
+      val p = longIndex.directCandidate(key)
+      if (p == 0L) {
+        null
+      } else {
+        val c = (p >>> shift).toInt
+        rows.reset(c, (p & mask).toInt, 1L)
+      }
+    }
+  }
+
+  /** Dense direct v2 records: the key is the probe key. */
+  final class DirectEncodedRows(state: CompactRelationState) extends Copy(state) {
+    override def getValue(key: Long): InternalRow = {
+      val p = longIndex.directCandidate(key)
+      if (p == 0L) {
+        null
+      } else {
+        records.decode(chunks((p >>> shift).toInt), Base + ((p & mask) << 3), key, null, 0L)
+      }
+    }
+
+    override def get(key: Long): Iterator[InternalRow] = {
+      val p = longIndex.directCandidate(key)
+      if (p == 0L) {
+        null
+      } else {
+        records.v2Iterator.reset((p >>> shift).toInt, (p & mask).toInt, 1L, key, null, 0L)
+      }
+    }
+  }
+
+  /** No stored values: the presence bitmap (or the range alone) answers; the row is rebuilt from the key. */
+  final class DirectKeyOnly(state: CompactRelationState) extends Copy(state) {
+    override def getValue(key: Long): InternalRow =
+      if (longIndex.directContains(key)) fromKey(key) else null
+
+    override def get(key: Long): Iterator[InternalRow] =
+      if (longIndex.directContains(key)) constants.reset(fromKey(key), 1L) else null
+  }
+
+  /** Null-aware (NOT IN): the presence bitmap (or the range alone) answers. */
+  final class DirectNoValues(state: CompactRelationState) extends Copy(state) {
+    override def getValue(key: Long): InternalRow =
+      if (longIndex.directContains(key)) dummy else null
+
+    override def get(key: Long): Iterator[InternalRow] =
+      if (longIndex.directContains(key)) constants.reset(dummy, 1L) else null
   }
 
   // ---------------------------------------------------------------- perfect hash, key stored before the group

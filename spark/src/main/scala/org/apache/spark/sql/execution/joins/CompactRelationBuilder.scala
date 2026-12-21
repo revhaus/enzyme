@@ -12,7 +12,7 @@ import org.apache.spark.sql.types.{DataType, DateType, Decimal, DecimalType, Lon
 import org.apache.spark.unsafe.Platform
 import org.apache.spark.unsafe.array.ByteArrayMethods
 
-import io.github.revhaus.enzyme.core.{Arena, BuildFallbackException, BuildPool, CompactIndexBuilder, FormatHeader, LongIndex, StagingBuffer}
+import io.github.revhaus.enzyme.core.{Arena, BuildFallbackException, BuildPool, CompactIndex, CompactIndexBuilder, FormatHeader, LongIndex, StagingBuffer}
 
 /**
  * Build settings, filled from the session conf (`CompactConf`).
@@ -27,6 +27,8 @@ import io.github.revhaus.enzyme.core.{Arena, BuildFallbackException, BuildPool, 
  * @param denseMaxGrowth below denseMinDensity, still dense when the relation grows by at most this share over the
  *                       perfect hash; 0 = off
  * @param denseStrided long keys with a common stride may use a strided dense table
+ * @param denseDirect dense unique builds keep records at their slot (or a presence bitmap) instead of the dense
+ *                    table, when that is not larger
  * @param keyFromRowEnabled perfect-hash long keys are verified from the stored row where possible
  * @param stockLikeSize the relation the driver builds reports the size the stock relation would report
  * @param builtinSizeEstimate estimate the built-in relation's size for the report and metrics
@@ -52,6 +54,7 @@ private[joins] final case class CompactBuildConf(
     denseMinDensity: Double = LongIndex.DEFAULT_MIN_DENSITY,
     denseMaxGrowth: Double = CompactBuildConf.DefaultDenseMaxGrowth,
     denseStrided: Boolean = true,
+    denseDirect: Boolean = true,
     keyFromRowEnabled: Boolean = true,
     stockLikeSize: Boolean = false,
     builtinSizeEstimate: Boolean = true,
@@ -102,6 +105,27 @@ private[joins] object CompactBuildStats extends OutcomeCounters {
  * are needed for the v2 value format only; without them the rows are stored as they are.
  */
 private[joins] object CompactRelationBuilder extends Logging {
+
+  /**
+   * The index of a build as the report and EXPLAIN name it: `perfect hash`; `dense`, `dense (stride N)`;
+   * `dense direct` (no table: records at their slot, or no stored values; every value of the range is a key),
+   * `dense direct + presence bitmap` (the same with holes in the range). A dense build that could have had direct
+   * records but kept the table says why (`note`).
+   */
+  def indexName(index: CompactIndex, indexByLong: Boolean, note: String): String = {
+    val long = index.longIndex()
+    if (!indexByLong || !long.isDense) {
+      "perfect hash"
+    } else if (long.isDirect) {
+      if (long.hasPresence) "dense direct + presence bitmap" else "dense direct"
+    } else if (long.stride() > 1) {
+      s"dense (stride ${long.stride()})"
+    } else if (note != null) {
+      s"dense ($note)"
+    } else {
+      "dense"
+    }
+  }
 
   def build(
       input: Iterator[InternalRow],
@@ -168,6 +192,7 @@ private[joins] object CompactRelationBuilder extends Logging {
     options.denseMinDensity = conf.denseMinDensity
     options.denseMaxGrowth = conf.denseMaxGrowth
     options.allowStrided = conf.denseStrided
+    options.denseDirect = conf.denseDirect
     options.threads = conf.buildThreads
     if (indexByLong && options.storeValues && conf.keyFromRowEnabled) {
       options.rowKey = ValueLayout.rowKey(key, numFields, keyEncoding).orNull
@@ -305,10 +330,7 @@ private[joins] object CompactRelationBuilder extends Logging {
       logDebug(s"built $relation")
       onReport(CompactBuildReport(CompactBuildReport.Compact,
         relation = relation.getClass.getSimpleName,
-        index =
-          if (!indexByLong || !index.longIndex().isDense) "perfect hash"
-          else if (index.longIndex().stride() > 1) s"dense (stride ${index.longIndex().stride()})"
-          else "dense",
+        index = CompactRelationBuilder.indexName(index, indexByLong, builder.denseDirectNote()),
         key = keyEncoding match {
           case CompactRelationState.IntField => "date as long"
           case CompactRelationState.LongField => "timestamp / decimal as long"

@@ -344,18 +344,28 @@ class CompactLayoutVariantsSuite extends AnyFunSuite {
 
   // ------------------------------------------------------------------ one class per layout
 
+  /** Dense direct records and key-only bitmaps need unique keys (null-aware builds keep one row per key anyway). */
+  private def duplicatesFor(className: String, upTo: Int): Seq[Int] =
+    if (className.startsWith("Direct") && className != "DirectNoValues") Seq(0) else 0 to upTo
+
   /** (expected class, key types, extras, key domain, conf, null-aware): the v1 layouts of the long path. */
+
   private lazy val copyCases: Seq[(String, Seq[DataType], Seq[DataType], Int, CompactBuildConf, Boolean)] = {
     val sparse = tuned(conf)(_.allowDense = false)
     val stored = sparse.copy(keyFromRowEnabled = false)
     val fixed = Seq(IntegerType, LongType)
     val variable = Seq(StringType, LongType)
-    val dense = tuned(conf)(_.forceDense = true)
+    // the dense table; dense direct records / presence bitmaps (forced: the classes are what is tested here)
+    val dense = tuned(conf) { o => o.forceDense = true; o.denseDirect = false }
+    val direct = tuned(conf) { o => o.forceDense = true; o.forceDenseDirect = true }
     Seq(
       ("DenseFixedRows", Seq(LongType), fixed, 2500, dense, false),
       ("DenseVarRows", Seq(LongType), variable, 2500, dense, false),
       ("DenseKeyOnly", Seq(LongType), Nil, 2500, dense, false),
       ("DenseNoValues", Seq(LongType), fixed, 2500, dense, true),
+      ("DirectFixedRows", Seq(LongType), fixed, 2500, direct, false),
+      ("DirectKeyOnly", Seq(LongType), Nil, 2500, direct, false),
+      ("DirectNoValues", Seq(LongType), fixed, 2500, direct, true),
       ("StoredKeyFixedRows", Seq(LongType), fixed, 0, stored, false),
       ("StoredKeyVarRows", Seq(LongType), variable, 0, stored, false),
       ("StoredKeyKeyOnly", Seq(IntegerType, ShortType), Nil, 0, sparse, false),
@@ -367,8 +377,8 @@ class CompactLayoutVariantsSuite extends AnyFunSuite {
   }
 
   test("every layout of the long path has its own read-only copy class, equal to the generic code") {
-    for ((className, keyTypes, extras, domain, buildConf, nullAware) <- copyCases; duplicates <- 0 to 2;
-        seed <- seeds; chunky <- Seq(false, true)) {
+    for ((className, keyTypes, extras, domain, buildConf, nullAware) <- copyCases;
+        duplicates <- duplicatesFor(className, 2); seed <- seeds; chunky <- Seq(false, true)) {
       val side = new BuildSide(Shape(keyTypes, extras, 1200, duplicates,
         nullKeyShare = if (nullAware) 0.0 else 0.1, keyDomain = domain), seed)
       val stock = side.stock(nullAware)
@@ -418,11 +428,13 @@ class CompactLayoutVariantsSuite extends AnyFunSuite {
     // the v2 layouts need the column types
     val v2Cases = Seq(
       ("DenseEncodedRows", Seq[DataType](LongType), Seq[DataType](IntegerType, LongType), 2500,
-        tuned(conf)(_.forceDense = true), false),
+        tuned(conf) { o => o.forceDense = true; o.denseDirect = false }, false),
+      ("DirectEncodedRows", Seq[DataType](LongType), Seq[DataType](IntegerType, LongType), 2500,
+        tuned(conf) { o => o.forceDense = true; o.forceDenseDirect = true }, false),
       ("StoredKeyEncodedRows", Seq[DataType](LongType), Seq[DataType](IntegerType, LongType), 0,
         tuned(conf)(_.allowDense = false), false))
     val all = copyCases.map(c => (c, false)) ++ v2Cases.map(c => (c, true))
-    assert(all.map(_._1._1).toSet.size == 14)
+    assert(all.map(_._1._1).toSet.size == 18 && all.size == CompactLongCopies.classes.size)
 
     def build(side: BuildSide, buildConf: CompactBuildConf, nullAware: Boolean, typed: Boolean)
         : CompactLongHashedRelation =
@@ -431,12 +443,12 @@ class CompactLayoutVariantsSuite extends AnyFunSuite {
 
     // a relation of another layout for every class: its data cannot be read into the copy
     val denseFixed = build(new BuildSide(Shape(Seq(LongType), Seq(IntegerType, LongType), 300, keyDomain = 600), 5L),
-      tuned(conf)(_.forceDense = true), nullAware = false, typed = false)
+      tuned(conf) { o => o.forceDense = true; o.denseDirect = false }, nullAware = false, typed = false)
     val storedVar = build(new BuildSide(Shape(Seq(LongType), Seq(StringType, LongType), 300), 5L),
       tuned(conf)(_.allowDense = false).copy(keyFromRowEnabled = false), nullAware = false, typed = false)
 
-    for (((className, keyTypes, extras, domain, buildConf, nullAware), typed) <- all; duplicates <- 0 to 1;
-        chunky <- Seq(false, true)) {
+    for (((className, keyTypes, extras, domain, buildConf, nullAware), typed) <- all;
+        duplicates <- duplicatesFor(className, 1); chunky <- Seq(false, true)) {
       val shape = Shape(keyTypes, extras, 1200, duplicates, nullKeyShare = if (nullAware) 0.0 else 0.1,
         keyDomain = domain)
       val c = if (chunky) buildConf.copy(chunkShift = 10) else buildConf

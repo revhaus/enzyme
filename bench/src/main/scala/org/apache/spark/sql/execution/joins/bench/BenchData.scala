@@ -19,6 +19,7 @@ import org.apache.spark.unsafe.Platform
  *  - `long`: sparse 64-bit keys (random-looking ids): the perfect hash
  *  - `dense`: consecutive longs: the dense table
  *  - `dens<N>`: one key in every N consecutive longs (density 1 / N)
+ *  - `pct<P>`: keys spread evenly over a range at density P% (`1000 + floor(i * 100 / P)`), holes in between
  *  - `strided`: hourly timestamps in microseconds (`base + i * 3600000000`): the strided dense table
  *  - `string`: 8 to 64 bytes
  *  - `composite`: two bigint columns, (order id, line number 0..7): a key row of 24 bytes
@@ -28,6 +29,7 @@ import org.apache.spark.unsafe.Platform
  *  - `fixed<N>`: the first N columns of a fixed-width row of 17 columns (9 bigint, 4 int, date, 2 double,
  *    boolean), N in 1..17; `fixed17` is a 152-byte row with a long key
  *  - `wide`: `fixed17` plus two strings of 16..48 and 72..112 bytes (about 300-byte rows)
+ *  - `keyonly`: the key column only (a key-only relation: semi / anti joins and joins that use no build column)
  */
 object BenchData {
 
@@ -61,10 +63,14 @@ object BenchData {
     val bytesKey: Boolean = stringKey || compositeKey
     val denseStep: Int = if (key == "dense") 1 else if (key.startsWith("dens")) key.stripPrefix("dens").toInt else 0
     val strided: Boolean = key == "strided"
-    require(bytesKey || strided || denseStep > 0 || key == "long", s"key $key")
+    /** `pct<P>`: density P% (1..100), keys spread evenly. */
+    val densePct: Int = if (key.startsWith("pct")) key.stripPrefix("pct").toInt else 0
+    require(densePct >= 0 && densePct <= 100, s"key $key")
+    require(bytesKey || strided || denseStep > 0 || densePct > 0 || key == "long", s"key $key")
 
+    val keyOnly: Boolean = value == "keyonly"
     val fixedColumns: Int = value match {
-      case "narrow" => 0
+      case "narrow" | "keyonly" => 0
       case "wide" => 17
       case v if v.startsWith("fixed") => v.stripPrefix("fixed").toInt
       case v => sys.error(s"value $v")
@@ -79,7 +85,8 @@ object BenchData {
         else if (compositeKey) Seq(StructField("k1", LongType, nullable = false), StructField("k2", LongType, nullable = false))
         else Seq(StructField("k", LongType, nullable = false))
       val values =
-        if (fixedColumns == 0) Seq(StructField("a", LongType, nullable = false))
+        if (keyOnly) Nil
+        else if (fixedColumns == 0) Seq(StructField("a", LongType, nullable = false))
         else FixedColumns.take(fixedColumns) ++
           (if (strings) Seq(StructField("name", StringType), StructField("descr", StringType)) else Nil)
       StructType(keys ++ values)
@@ -92,6 +99,7 @@ object BenchData {
     /** The long key of key index `ki` (any `ki`, also the miss range). */
     def longKey(ki: Long): Long =
       if (strided) StrideBase + ki * Stride
+      else if (densePct > 0) 1000L + ki * 100 / densePct
       else if (denseStep == 1) 1000L + ki
       else if (denseStep > 1) 1000L + ki * denseStep + mod(mix(ki), denseStep)
       else mix(ki)
@@ -104,6 +112,21 @@ object BenchData {
         if ((r & 1) == 0) StrideBase + ki * Stride + 1 + mod(r >>> 1, Stride - 1)
         else if ((r & 2) == 0) StrideBase + (rows + ki) * Stride
         else StrideBase - (1 + ki) * Stride
+      } else if (densePct > 0) {
+        // half in a hole of the range (when there are holes), half outside the range
+        val span = (rows.toLong - 1) * 100 / densePct + 1
+        var k = -1L
+        var t = 0L
+        while (k < 0 && densePct < 100 && (r & 1) == 0 && t < 64) {
+          val off = mod(mix(r + t), span)
+          // off is a key exactly when some ki has ki * 100 / densePct == off
+          val ki = (off * densePct + 99) / 100
+          if (ki * 100 / densePct != off) k = 1000L + off
+          t += 1
+        }
+        if (k >= 0) k
+        else if ((r & 2) == 0) 1000L + span + mod(mix(r), rows.toLong)
+        else 999L - mod(mix(r), rows.toLong)
       } else if (denseStep == 1) {
         // outside the range, on both sides
         if ((r & 1) == 0) 1000L + rows + mod(mix(r), rows.toLong) else 999L - mod(mix(r), rows.toLong)
@@ -167,7 +190,9 @@ object BenchData {
       val o = s.keyColumns - 1
       val h = mix(i ^ 0x1234567L)
       val n = s.fixedColumns
-      if (n == 0) {
+      if (s.keyOnly) {
+        // the key alone
+      } else if (n == 0) {
         w.write(o + 1, mod(h, 1000000L))
       } else {
         if (n >= 1) w.write(o + 1, mod(h, 1000000000000L))                             // id2

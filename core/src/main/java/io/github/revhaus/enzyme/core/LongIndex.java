@@ -8,7 +8,9 @@ package io.github.revhaus.enzyme.core;
  * long key -> arena position of its group, or 0.
  *
  * Dense mode: a 32-bit position per value of [min, max], no stored key and no fingerprint (the slot is the
- * key). A strided dense table ({@link #stride} > 1) has a slot per value
+ * key). Dense direct mode (unique keys, stride 1): no table at all; the group of slot {@code key - min} lies at
+ * a position computed from the slot ({@link #directPosition}), and an optional presence bitmap (one bit per
+ * slot) tells the slots that hold a key from the holes of the range. A strided dense table ({@link #stride} > 1) has a slot per value
  * {@code min + i * stride} only: keys such as hourly timestamps or scaled decimals, whose gaps share a
  * common divisor. MPHF mode: perfect hash -> 40-bit entry -> fingerprint check -> the key is compared, either with the
  * key word stored in front of the group or with the key read back from the first row ({@link RowKey}).
@@ -29,6 +31,8 @@ public final class LongIndex {
    */
   public static final double DEFAULT_MIN_DENSITY = 0.3;
   static final long MAX_DENSE_SLOTS = Integer.MAX_VALUE - 16;
+  /** Dense direct mode without a bitmap: every slot holds a key. */
+  private static final long[] ALL_PRESENT = {-1L};
 
   private final boolean dense;
   private final long min;
@@ -45,9 +49,34 @@ public final class LongIndex {
   private final long[] entries;
   private final Arena arena;
   private final ArenaLayout layout;
+  /** Dense direct mode: no table; positions are computed from the slot. */
+  private final boolean direct;
+  /** Dense direct mode: slots of [min, max]. */
+  private final long slots;
+  /** Dense direct mode: one bit per slot, set when the slot holds a key; null when every slot does. */
+  private final long[] present;
+  /**
+   * Dense direct mode, what a probe reads: {@link #present}, or one word of ones read for every slot
+   * ({@link #probeMask} 0) when every slot holds a key. The probe has no test of whether a bitmap exists: a
+   * branch that is constant per relation but differs between the relations of one JVM would let the JIT
+   * compile the probe for one kind and trap on the other (see the 0.1.1 notes on rare branches).
+   */
+  private final long[] probeBits;
+  private final int probeMask;
+  /** Dense direct mode: record words, the arena's chunk shift, and log2 of the slots per chunk. */
+  private final int recordWords;
+  private final int chunkShift;
+  private final int slotShift;
+  private final long slotMask;
 
   private LongIndex(boolean dense, long min, long max, long stride, int[] table, long seed, Mphf mphf,
       long[] entries, Arena arena, ArenaLayout layout) {
+    this(dense, min, max, stride, table, seed, mphf, entries, arena, layout, false, null, 0, 0, 0);
+  }
+
+  private LongIndex(boolean dense, long min, long max, long stride, int[] table, long seed, Mphf mphf,
+      long[] entries, Arena arena, ArenaLayout layout, boolean direct, long[] present, int recordWords,
+      int chunkShift, int slotShift) {
     if (stride < 1) {
       throw new IllegalArgumentException("stride " + stride);
     }
@@ -64,6 +93,71 @@ public final class LongIndex {
     this.entries = entries;
     this.arena = arena;
     this.layout = layout;
+    this.direct = direct;
+    this.slots = direct ? max - min + 1 : 0;
+    this.present = present;
+    this.probeBits = present != null ? present : ALL_PRESENT;
+    this.probeMask = present != null ? -1 : 0;
+    this.recordWords = recordWords;
+    this.chunkShift = chunkShift;
+    this.slotShift = slotShift;
+    this.slotMask = (1L << slotShift) - 1;
+  }
+
+  /**
+   * A dense direct index over [min, max] (stride 1, unique keys): records of {@code recordWords} words (0 = no
+   * stored values) in an arena of chunk shift {@code chunkShift}, laid out by {@link #directPosition};
+   * {@code present} = the presence bitmap, or null when every slot holds a key.
+   */
+  static LongIndex direct(long min, long max, long[] present, int recordWords, int chunkShift) {
+    int slotShift = directSlotShift(recordWords, chunkShift);
+    if (slotShift < 0 || max - min < 0 || max - min >= MAX_DENSE_SLOTS) {
+      throw new IllegalArgumentException("dense direct: [" + min + ", " + max + "], " + recordWords + " words");
+    }
+    return new LongIndex(true, min, max, 1, null, 0, null, null, null, null, true, present, recordWords,
+        chunkShift, slotShift);
+  }
+
+  /**
+   * Dense direct layout: log2 of the slots of one arena chunk, the largest power of two whose records fit
+   * behind the chunk's first word (word 0 of chunk 0 is the arena header; word 0 of the other chunks is unused,
+   * so that every chunk has the same layout). -1 when not even one record fits. Records of no words: every slot
+   * is in chunk 0.
+   */
+  public static int directSlotShift(int recordWords, int chunkShift) {
+    if (recordWords == 0) {
+      return 62;
+    }
+    long fit = (Arena.usableWords(chunkShift) - 1) / recordWords;
+    return fit < 1 ? -1 : 63 - Long.numberOfLeadingZeros(fit);
+  }
+
+  /**
+   * Dense direct layout: the arena position of the record of {@code slot}. Chunk {@code slot >>> slotShift},
+   * word {@code 1 + (slot mod 2^slotShift) * recordWords}; records of no words are all at position 1 (behind
+   * the arena header, where a dense group without words also lies).
+   */
+  public static long directPosition(long slot, int recordWords, int chunkShift, int slotShift) {
+    return ((slot >>> slotShift) << chunkShift) + 1 + (slot & ((1L << slotShift) - 1)) * recordWords;
+  }
+
+  /** Dense direct layout: the number of arena chunks of {@code slots} slots (at least 1, the header). */
+  public static long directChunks(long slots, int recordWords, int chunkShift) {
+    if (recordWords == 0) {
+      return 1;
+    }
+    int slotShift = directSlotShift(recordWords, chunkShift);
+    return Math.max(1, (slots + (1L << slotShift) - 1) >>> slotShift);
+  }
+
+  /** Dense direct layout: the words of chunk {@code chunk} of an arena of {@code slots} slots. */
+  public static long directChunkWords(long chunk, long slots, int recordWords, int chunkShift) {
+    if (recordWords == 0) {
+      return 1;
+    }
+    int slotShift = directSlotShift(recordWords, chunkShift);
+    long first = chunk << slotShift;
+    return 1 + Math.min(1L << slotShift, slots - first) * recordWords;
   }
 
   static LongIndex dense(long min, long max, int[] table) {
@@ -162,6 +256,51 @@ public final class LongIndex {
     return dense;
   }
 
+  /** Dense direct mode: no table, probes go through {@link #directCandidate}. */
+  public boolean isDirect() {
+    return direct;
+  }
+
+  /** Dense direct mode: whether a presence bitmap tells the keys from the holes of the range. */
+  public boolean hasPresence() {
+    return present != null;
+  }
+
+  /** Dense direct mode: whether slot {@code slot} (in [0, slots)) holds a key. */
+  public boolean holds(long slot) {
+    return present == null || (present[(int) (slot >>> 6)] & (1L << slot)) != 0;
+  }
+
+  /** Dense direct mode: the arena position of the record of {@code slot}. */
+  public long directPosition(long slot) {
+    return ((slot >>> slotShift) << chunkShift) + 1 + (slot & slotMask) * recordWords;
+  }
+
+  /**
+   * Dense direct mode only: whether {@code key} is a key of the relation, without its position (relations
+   * without stored values need nothing else).
+   */
+  public boolean directContains(long key) {
+    long slot = key - min;
+    return Long.compareUnsigned(slot, slots) < 0 && (probeBits[(int) (slot >>> 6) & probeMask] & (1L << slot)) != 0;
+  }
+
+  /**
+   * Dense direct mode only: the position of the record of {@code key}, or 0. One unsigned comparison for the
+   * range, one bit of the presence bitmap (of a word of ones without a bitmap), then the position is computed:
+   * no table load.
+   */
+  public long directCandidate(long key) {
+    long slot = key - min;
+    if (Long.compareUnsigned(slot, slots) >= 0) {
+      return 0;
+    }
+    if ((probeBits[(int) (slot >>> 6) & probeMask] & (1L << slot)) == 0) {
+      return 0;
+    }
+    return ((slot >>> slotShift) << chunkShift) + 1 + (slot & slotMask) * recordWords;
+  }
+
   /** Dense mode with a stride above 1: probes go through {@link #stridedCandidate}. */
   public boolean isStrided() {
     return strided;
@@ -208,6 +347,9 @@ public final class LongIndex {
   }
 
   public long lookup(long key) {
+    if (direct) {
+      return directCandidate(key);
+    }
     if (dense) {
       return strided ? stridedCandidate(key) : denseCandidate(key);
     }
@@ -222,11 +364,18 @@ public final class LongIndex {
     return table;
   }
 
+  long[] presence() {
+    return present;
+  }
+
   Mphf mphf() {
     return mphf;
   }
 
   public long sizeInBytes() {
+    if (direct) {
+      return 16 + (present == null ? 0 : 16 + 8L * present.length);
+    }
     if (dense) {
       return 16 + 4L * table.length;
     }

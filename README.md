@@ -56,8 +56,8 @@ The plan ends with what the join got:
 == Extended Information (Enzyme) ==
 broadcast:
 broadcast hash join 1: build keys [k]
-  compact relation: CompactLongHashedRelation, dense index, key long, values v2 records, 2000000 keys, 2000000 rows
-  size 22.9 MiB, built-in relation (estimate) 79.3 MiB (compact = 28.9%), built in 307 ms
+  compact relation: CompactLongHashedRelation, dense direct index, key long, values v2 records, 2000000 keys, 2000000 rows
+  size 15.3 MiB, built-in relation (estimate) 79.3 MiB (compact = 19.3%), built in 290 ms
 ```
 
 To compare, run the same query after `SET spark.enzyme.broadcast.enabled=false`.
@@ -114,7 +114,9 @@ Spark keeps a broadcast build side in a `LongHashedRelation` (single long key) o
 The compact relation instead uses:
 
 - instead of an open-addressing hash table, a minimal perfect hash (about 5.4 bytes per key), or a dense table for long keys whose range is mostly used
-  (also keys spaced by a stride, such as hourly timestamps or scaled decimals);
+  (also keys spaced by a stride, such as hourly timestamps or scaled decimals); for unique dense keys no table
+  at all: records of one size at `(key - min) * record size` with a presence bitmap for the holes, or the bitmap
+  alone when nothing but the key is stored;
 - a write-once arena for the rows; keys that can be read back from the row are not stored twice, and build
   sides that consist of the key alone store no rows;
 - compact "v2" records for fixed-width value columns, decoded on a hit.
