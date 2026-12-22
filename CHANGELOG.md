@@ -6,7 +6,7 @@ versions follow [early semantic versioning](https://www.scala-lang.org/blog/2021
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-21
+## [0.2.0] - 2026-12-22
 
 ### Added
 - Dense direct records for broadcast relations with dense long keys (`spark.enzyme.broadcast.dense.direct.enabled`,
