@@ -5,7 +5,7 @@ A drop-in Spark SQL extension: add a jar and a setting, keep your queries as the
 `broadcast` holds broadcast hash joins in a fraction of the memory; `asof` (on by default) runs
 `Dataset.joinAsOf` as a broadcast or sort-merge as-of join instead of a correlated subquery.
 
-**Status: 0.1, the first release.** Configuration keys and metric names can still change before 1.0
+**Status: 0.2.** Configuration keys and metric names can still change before 1.0
 (CHANGELOG.md lists every change).
 
 ## Why
